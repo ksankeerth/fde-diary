@@ -1,0 +1,184 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://contracts.meridian.local/tokens/scan-assertion.schema.json",
+  "title": "Kiosk scan assertion (kiosk-scan+jwt)",
+  "description": "The signed proof that a bag tag was scanned (or typed) at one belt kiosk, in one session. Compact JWS, ES256, signed in the kiosk app with a non-exportable Android Keystore key. The kiosk creates it; kiosk-backend and the belt agent pass it on byte for byte and never change it; the identity provider verifies it against the kiosk's JWKS and uses it as the RFC 8693 subject_token. The schemas below are the decoded JOSE header and claims set. Rules no JSON Schema can express are under $comment and in 'checks'. Never logged anywhere, by anyone.",
+  "type": "object",
+  "required": [
+    "header",
+    "claims"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "header": {
+      "$ref": "#/$defs/Header"
+    },
+    "claims": {
+      "$ref": "#/$defs/Claims"
+    }
+  },
+  "$defs": {
+    "Header": {
+      "type": "object",
+      "description": "JOSE header. Closed: no jwk, jku, x5u, x5c or crit, so a scan can never bring its own key or point to one.",
+      "required": [
+        "alg",
+        "typ",
+        "kid"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "alg": {
+          "const": "ES256",
+          "description": "Only ES256. Verifiers reject every other value, including 'none'."
+        },
+        "typ": {
+          "const": "kiosk-scan+jwt",
+          "description": "Explicit type (RFC 8725 §3.11), so this token can't be confused with any other JWT, for example the key proof (kiosk-key-proof+jwt)."
+        },
+        "kid": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{43}$",
+          "description": "The key's RFC 7638 thumbprint (SHA-256, base64url), assigned by kiosk-backend at POST /v1/kiosks/{kioskId}/signing-keys. Must be an active key in this kiosk's JWKS."
+        }
+      }
+    },
+    "Claims": {
+      "type": "object",
+      "description": "Claims set. Closed: no name, no flight, no other personal data. Adding a claim is a contract change (review trigger).",
+      "required": [
+        "iss",
+        "aud",
+        "sub",
+        "kiosk",
+        "tag",
+        "method",
+        "nonce",
+        "iat",
+        "nbf",
+        "exp",
+        "jti"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "iss": {
+          "$ref": "../shared/conversation.schema.yaml#/$defs/KioskId",
+          "description": "The kiosk ID. Registered in the identity provider as a trusted issuer, with the JWKS URL /v1/kiosks/{kioskId}/jwks.json."
+        },
+        "aud": {
+          "type": "string",
+          "format": "uri",
+          "pattern": "^https://",
+          "description": "The identity provider's issuer, exactly as `issuer` in GET /v1/kiosk-config (e.g. https://thunderid.meridian.local). A single string, not an array. The kiosk never hard-codes it."
+        },
+        "sub": {
+          "$ref": "../shared/conversation.schema.yaml#/$defs/SessionId",
+          "description": "The session ID, not the tag. Keeps the same bag from being tracked across sessions and allows more than one bag per session. Becomes the delegated token's `sub`."
+        },
+        "kiosk": {
+          "$ref": "../shared/conversation.schema.yaml#/$defs/KioskId",
+          "$comment": "Must equal iss.",
+          "description": "Same value as iss. Kept as its own claim because the identity provider copies attributes, not `iss`, into the delegated token."
+        },
+        "tag": {
+          "type": "string",
+          "pattern": "^[012][0-9]{9}$",
+          "description": "The bag tag number (10-digit licence plate, first digit 0, 1 or 2). Travels only here, in the delegated tokens' `tag` claim, and in MCP tool arguments set by code. Never logged, never shown, never given to the LLM."
+        },
+        "method": {
+          "enum": [
+            "scan",
+            "manual"
+          ],
+          "description": "How the tag was entered. Production: `scan` only; kiosk-backend refuses `manual`. The demo build allows `manual` (scan.request `allow_manual: true`). Logged."
+        },
+        "nonce": {
+          "type": "string",
+          "minLength": 22,
+          "maxLength": 64,
+          "pattern": "^[A-Za-z0-9_-]+$",
+          "description": "Copied from the WebSocket message scan.request. Ties the scan to one open request, so a scan can't be made before it was asked for. Never logged."
+        },
+        "iat": {
+          "type": "integer",
+          "minimum": 1700000000,
+          "description": "Issued at, seconds since the epoch, from the tablet's clock.",
+          "$comment": "Must be <= now + 30 s."
+        },
+        "nbf": {
+          "type": "integer",
+          "minimum": 1700000000,
+          "$comment": "Must equal iat.",
+          "description": "Required, = iat. The identity provider refuses a future nbf (tested), so a tablet clock running fast is caught there too."
+        },
+        "exp": {
+          "type": "integer",
+          "minimum": 1700000000,
+          "$comment": "exp - iat must be greater than 0 and at most 120.",
+          "description": "Expiry: at most 2 minutes after iat."
+        },
+        "jti": {
+          "type": "string",
+          "format": "uuid",
+          "description": "A random UUID per scan. kiosk-backend is the replay check (the identity provider doesn't track jti for external issuers)."
+        }
+      }
+    }
+  },
+  "checks": {
+    "$comment": "Who verifies what. Each line is a negative test in testing/security-tests.md. The identity provider does NOT check typ, the claim set, the lifetime or the tag format (tested 2026-12-26), so kiosk-backend and the belt agent both do.",
+    "kiosk-app": [
+      "creates a scan only while a scan.request is open, with its nonce",
+      "typed entry only if scan.request allow_manual is true",
+      "checks the tag format before signing; never stores or logs the tag",
+      "signs with an active Keystore key whose usable_from has passed; the private key never leaves the device"
+    ],
+    "kiosk-backend": [
+      "signature, against an active or retiring key of the connected kiosk (by kid)",
+      "header exactly as above (alg, typ, kid; nothing else)",
+      "claims closed set; tag format",
+      "iss and kiosk = the kiosk ID of this mTLS connection",
+      "sub = this session",
+      "nonce = the nonce of the open request with this request_id; request not expired",
+      "aud = the identity provider's issuer",
+      "nbf = iat; iat <= now + 30 s; 0 < exp - iat <= 120; exp not passed (30 s skew)",
+      "jti not seen before (stored until exp + skew, persisted across restarts)",
+      "method = scan, unless the request allowed manual",
+      "tag limit (see kiosk-session.asyncapi.yaml)",
+      "on any failure: scan.rejected { invalid }; the reason is logged, the scan is not"
+    ],
+    "belt-agent": [
+      "the same signature, header, claim, time and iss/kiosk/sub checks (iss = its own belt's kiosk, else scan_failed { wrong_kiosk })",
+      "jti not seen by this agent",
+      "iat >= agent process start + 30 s",
+      "method = scan, unless the agent's config has allow_manual: true (default false; demo build true)",
+      "uses the scan only as subject_token; reads the tag from the delegated tokens' tag claim, which must equal across the three tokens"
+    ],
+    "identity-provider": [
+      "signature against the kiosk's JWKS (cached up to jwks_cache_ttl), iss = a trusted issuer, aud = itself, exp, nbf; refuses alg none",
+      "issues scopes only through the kiosk's Authorization Mapping rule on kiosk (tested 2026-12-26)"
+    ]
+  },
+  "examples": [
+    {
+      "header": {
+        "alg": "ES256",
+        "typ": "kiosk-scan+jwt",
+        "kid": "NzbLsXh8uDCcd-6MNwXF4W_7noWXFZAfHkxZsRGC9Xs"
+      },
+      "claims": {
+        "iss": "kiosk-belt-07",
+        "aud": "https://thunderid.meridian.local",
+        "sub": "s-9fQ2xLmA7kWp3RtZ",
+        "kiosk": "kiosk-belt-07",
+        "tag": "0176123456",
+        "method": "scan",
+        "nonce": "Zk3pQ8vN2mLx7RtYw4sBcA",
+        "iat": 1797761770,
+        "nbf": 1797761770,
+        "exp": 1797761890,
+        "jti": "6f1c2b9e-4d7a-4c1e-9b3f-2a8d5e0c7f14"
+      }
+    }
+  ]
+}

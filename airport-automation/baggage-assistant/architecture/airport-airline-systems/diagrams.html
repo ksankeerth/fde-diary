@@ -1,0 +1,49 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Mock systems architecture</title>
+<meta name="claude:search" content="Draft architecture diagram for the mock MCP systems of a fictional airport baggage assistant: the checks each system makes on every call.">
+<link rel="preconnect" href="https://fonts.googleapis.com"><link href="https://fonts.googleapis.com/css2?family=Schibsted+Grotesk:wght@400;600;700&display=swap" rel="stylesheet">
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#e7e4df,#171513);--ink:light-dark(#111,#ece8e2);--panel:light-dark(#fff,#24211e);--mute:light-dark(#55504a,#a9a29a);--acc:light-dark(#c8371e,#ef6a4f)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 "Schibsted Grotesk",system-ui,sans-serif;overflow-x:clip}
+html{scroll-padding-top:72px}
+header,main{max-width:1240px;margin:0 auto;padding:0 20px}
+header{padding-top:40px}
+h1{font-size:clamp(32px,5vw,48px);line-height:1.05;margin:0 0 12px;font-weight:700}
+.lead{max-width:70ch;margin:0 0 8px}
+.draft{color:var(--mute);font-size:14px;margin:0 0 20px}
+.scroll{display:flex;gap:8px;overflow-x:auto;padding:10px 0 14px;border-bottom:1px solid var(--ink)}
+.scroll a{flex:none;color:var(--ink);text-decoration:none;padding:8px 14px;border:1px solid var(--ink);border-radius:999px;font-size:14px;min-height:44px;display:flex;align-items:center}
+.scroll a:hover,.scroll a:focus-visible{background:var(--ink);color:var(--bg)}
+@media(min-width:900px){.scroll{position:sticky;top:0;background:var(--bg);z-index:1}}
+section{padding:36px 0 8px}
+h2{font-size:26px;line-height:1.15;margin:0 0 14px}
+figure{margin:0;background:var(--panel);border-radius:10px;padding:18px}
+figcaption{margin-top:12px;max-width:80ch;color:var(--mute);font-size:15px}
+svg{display:block;width:100%;height:auto;color:var(--ink);font-family:"Schibsted Grotesk",system-ui,sans-serif}
+svg .bx{fill:var(--bg);stroke:var(--ink);stroke-width:1.2}
+svg .bx.acc{stroke:var(--acc);stroke-width:2}
+svg .note{fill:none;stroke:var(--mute);stroke-dasharray:4 3}
+svg .note.acc{stroke:var(--acc)}
+svg .t{fill:var(--ink);font-size:14px;font-weight:600}
+svg .s{fill:var(--mute);font-size:12px}
+svg .l{fill:var(--ink);font-size:12px;paint-order:stroke;stroke:var(--panel);stroke-width:4px;stroke-linejoin:round}
+svg .acct{fill:var(--acc)}
+svg .ln{fill:none;stroke:var(--ink);stroke-width:1.3}
+svg .ln.acc{stroke:var(--acc);stroke-width:1.8}
+svg .dash{stroke-dasharray:5 4}
+svg .accf{fill:var(--acc)}
+svg .life{stroke:var(--mute);stroke-dasharray:3 4}
+footer{max-width:1240px;margin:40px auto 60px;padding:0 20px;color:var(--mute);font-size:14px}
+</style></head><body>
+<header>
+<h1>Mock systems architecture</h1>
+<p class="lead">Four fake MCP systems: airport ops, airline DCS, bag tracking and mishandled bags. Each verifies the token itself and returns only the scanned bag's data.</p>
+<p class="draft">Draft for review, 2026-12-26. Python, mcp 2.4.1. Tools served exactly as in the MCP tool contracts.</p>
+<nav class="scroll"><a href="#checks">Checks on every call</a></nav>
+</header>
+<main><section id="checks"><h2>The system doesn&#x27;t trust the gateway</h2><figure><svg viewBox="0 0 960 392" role="img" aria-label="System checks on every call: token, scope and arguments; for passenger tools also delegation, same-belt binding and tag; then the handler returns only that tag&#x27;s data."><defs><marker id="m1a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="currentColor"/></marker><marker id="m1r" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="accf"/></marker></defs><rect x="20" y="40" width="150" height="64" rx="6" class="bx"/><text x="95.0" y="68.0" text-anchor="middle" class="t">Gateway or direct</text><text x="95.0" y="85.0" text-anchor="middle" class="s">Authorization: Bearer</text><rect x="200" y="40" width="190" height="64" rx="6" class="bx"/><text x="295.0" y="68.0" text-anchor="middle" class="t">1. token</text><text x="295.0" y="85.0" text-anchor="middle" class="s">signature, iss, aud, exp</text><text x="295" y="124" text-anchor="middle" class="s">→ 401</text><rect x="420" y="40" width="190" height="64" rx="6" class="bx"/><text x="515.0" y="68.0" text-anchor="middle" class="t">2. scope</text><text x="515.0" y="85.0" text-anchor="middle" class="s">tool scope in token</text><text x="515" y="124" text-anchor="middle" class="s">→ 403</text><rect x="640" y="40" width="190" height="64" rx="6" class="bx"/><text x="735.0" y="68.0" text-anchor="middle" class="t">3. arguments</text><text x="735.0" y="85.0" text-anchor="middle" class="s">contract input schema</text><text x="735" y="124" text-anchor="middle" class="s">→ invalid_argument</text><rect x="200" y="190" width="190" height="64" rx="6" class="bx acc"/><text x="295.0" y="218.0" text-anchor="middle" class="t acct">4. delegated</text><text x="295.0" y="235.0" text-anchor="middle" class="s">act, token-exchange</text><text x="295" y="274" text-anchor="middle" class="s acct">→ not_delegated</text><rect x="420" y="190" width="190" height="64" rx="6" class="bx acc"/><text x="515.0" y="218.0" text-anchor="middle" class="t acct">5. binding</text><text x="515.0" y="235.0" text-anchor="middle" class="s">idp ↔ client_id, same belt</text><text x="515" y="274" text-anchor="middle" class="s acct">→ binding_mismatch</text><rect x="640" y="190" width="190" height="64" rx="6" class="bx acc"/><text x="735.0" y="218.0" text-anchor="middle" class="t acct">6. tag</text><text x="735.0" y="235.0" text-anchor="middle" class="s">argument = token tag</text><text x="735" y="274" text-anchor="middle" class="s acct">→ tag_mismatch</text><path d="M170,72 L198,72" class="ln" marker-end="url(#m1a)"/><path d="M390,72 L418,72" class="ln" marker-end="url(#m1a)"/><path d="M390,222 L418,222" class="ln" marker-end="url(#m1a)"/><path d="M610,72 L638,72" class="ln" marker-end="url(#m1a)"/><path d="M610,222 L638,222" class="ln" marker-end="url(#m1a)"/><path d="M830,72 L860,72 L860,150 L295,150 L295,188" class="ln acc" marker-end="url(#m1r)"/><text x="578" y="144" text-anchor="middle" class="l acct">passenger tools only</text><path d="M860,150 L860,330 L832,330" class="ln" marker-end="url(#m1a)"/><text x="868" y="250" text-anchor="start" class="l">public tools</text><path d="M830,222 L845,222 L845,300 L722,300 L722,312" class="ln" marker-end="url(#m1a)"/><rect x="640" y="314" width="190" height="64" rx="6" class="bx acc"/><text x="735.0" y="342.0" text-anchor="middle" class="t acct">7. handler</text><text x="735.0" y="359.0" text-anchor="middle" class="s">that tag&#x27;s data, tag_suffix</text><rect x="200" y="314" width="410" height="64" rx="6" class="note"/><text x="405.0" y="342.0" text-anchor="middle" class="t">Decision log, one line per call</text><text x="405.0" y="359.0" text-anchor="middle" class="s">tool · client_id · grant_type · sub · idp · decision · reason</text></svg><figcaption>Token and scope failures are HTTP errors; the rest are MCP tool errors the agent can act on. Passenger tools add three checks the gateway can&#x27;t make.</figcaption></figure></section></main>
+<footer>Red marks the passenger-only checks.</footer>
+</body></html>

@@ -1,0 +1,157 @@
+{
+  "$comment": "MCP tools/list for this system. Access rules in _meta['local.meridian/access'] (meaning: contracts/README.md, 'MCP tools'); scopes must match contracts/identity/scopes.yaml. Errors: ../tool-error.schema.json.",
+  "server": "airline-dcs",
+  "endpoint": "/airline-dcs/mcp",
+  "resource_server": "https://airline-dcs.meridian.local",
+  "tools": [
+    {
+      "name": "get_checked_bags",
+      "title": "Checked bags on the booking",
+      "description": "Bags checked on the passenger's booking and where they were checked to. Needs a verified scan. Unknown tag: tool error not_found.",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "tag"
+        ],
+        "properties": {
+          "tag": {
+            "$ref": "../../tokens/scan-assertion.schema.json#/$defs/Claims/properties/tag"
+          }
+        }
+      },
+      "outputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "tag_suffix",
+          "bags_on_booking",
+          "legs",
+          "checked_to",
+          "through_checked",
+          "accepted_at"
+        ],
+        "properties": {
+          "tag_suffix": {
+            "$ref": "../../shared/conversation.schema.yaml#/$defs/TagSuffix"
+          },
+          "bags_on_booking": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 20
+          },
+          "legs": {
+            "type": "array",
+            "maxItems": 6,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "flight",
+                "from",
+                "to",
+                "date"
+              ],
+              "properties": {
+                "flight": {
+                  "$ref": "../../shared/conversation.schema.yaml#/$defs/FlightNumber"
+                },
+                "from": {
+                  "$ref": "../../shared/conversation.schema.yaml#/$defs/AirportCode"
+                },
+                "to": {
+                  "$ref": "../../shared/conversation.schema.yaml#/$defs/AirportCode"
+                },
+                "date": {
+                  "type": "string",
+                  "format": "date"
+                }
+              }
+            }
+          },
+          "checked_to": {
+            "$ref": "../../shared/conversation.schema.yaml#/$defs/AirportCode"
+          },
+          "through_checked": {
+            "type": "boolean"
+          },
+          "accepted_at": {
+            "type": "string",
+            "format": "date-time"
+          }
+        }
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      },
+      "_meta": {
+        "local.meridian/access": {
+          "scope": "booking-bags:read",
+          "class": "passenger",
+          "injected": [
+            "tag"
+          ],
+          "llm_selector": "bag"
+        }
+      }
+    },
+    {
+      "name": "get_passenger_details",
+      "title": "Passenger details",
+      "description": "Name, contact and seat for a booking. Staff only.",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "booking_ref"
+        ],
+        "properties": {
+          "booking_ref": {
+            "type": "string",
+            "pattern": "^[A-Z0-9]{6}$"
+          }
+        }
+      },
+      "outputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "name"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "maxLength": 100
+          },
+          "email": {
+            "type": "string",
+            "maxLength": 100
+          },
+          "phone": {
+            "type": "string",
+            "maxLength": 20
+          },
+          "seat": {
+            "type": "string",
+            "maxLength": 4
+          }
+        }
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      },
+      "_meta": {
+        "local.meridian/access": {
+          "scope": "passengers:read",
+          "class": "staff"
+        }
+      }
+    }
+  ]
+}

@@ -1,0 +1,45 @@
+# airline-dcs: checked bags per tag. Keys starting with _ are never returned.
+# Dates are written as the offset of the flight they refer to, and resolve to that day.
+
+bags:
+  "0176904821":   # A
+    { _booking: EKA4X2, bags_on_booking: 1, checked_to: MRD, through_checked: false, accepted_at: -9h,
+      legs: [{ flight: EK650, from: DXB, to: MRD, date: -55m }] }
+  "0176900193":   # B
+    { _booking: EKB7Q9, bags_on_booking: 1, checked_to: MRD, through_checked: false, accepted_at: -9h,
+      legs: [{ flight: EK650, from: DXB, to: MRD, date: -55m }] }
+  "0157903317":   # C
+    { _booking: QRC3M1, bags_on_booking: 1, checked_to: MRD, through_checked: false, accepted_at: -1d4h,
+      legs: [{ flight: QR011, from: DOH, to: MRD, date: -21h }] }
+  "0176905502":   # D
+    { _booking: EKD5R8, bags_on_booking: 2, checked_to: MRD, through_checked: false, accepted_at: -9h,
+      legs: [{ flight: EK650, from: DXB, to: MRD, date: -55m }] }
+  "0176905503":   # E
+    { _booking: EKD5R8, bags_on_booking: 2, checked_to: MRD, through_checked: false, accepted_at: -9h,
+      legs: [{ flight: EK650, from: DXB, to: MRD, date: -55m }] }
+  "0618607744":   # F
+    { _booking: SQF2K6, bags_on_booking: 1, checked_to: SYD, through_checked: true, accepted_at: -14h,
+      legs: [{ flight: SQ318, from: SIN, to: MRD, date: -1h10m }, { flight: SQ231, from: MRD, to: SYD, date: +3h }] }
+  "0176906060":   # H
+    { _booking: EKH8T3, bags_on_booking: 1, checked_to: MRD, through_checked: false, accepted_at: -9h,
+      legs: [{ flight: EK650, from: DXB, to: MRD, date: -55m }] }
+  "0235901234":   # I
+    { _booking: TKI4N7, bags_on_booking: 1, checked_to: MRD, through_checked: false, accepted_at: -5h,
+      legs: [{ flight: TK1979, from: IST, to: MRD, date: -25m }] }
+  "0176907070":   # J
+    { _booking: EKJ6P2, bags_on_booking: 1, checked_to: MRD, through_checked: false, accepted_at: -1d9h,
+      legs: [{ flight: EK650, from: DXB, to: MRD, date: -1d2h }] }
+  "0220908080":   # K
+    { _booking: LHK9W5, bags_on_booking: 1, checked_to: MRD, through_checked: false, accepted_at: -2d3h,
+      legs: [{ flight: LH2326, from: FRA, to: MRD, date: -2d }] }
+  "0057900505":   # L
+    { _booking: AFL1Z8, bags_on_booking: 1, checked_to: MRD, through_checked: false, accepted_at: -3h,
+      legs: [{ flight: AF1680, from: CDG, to: MRD, date: -15m }] }
+  "0176901111":   # M
+    { _booking: EKM2V4, bags_on_booking: 1, checked_to: MRD, through_checked: false, accepted_at: -5d9h,
+      legs: [{ flight: EK650, from: DXB, to: MRD, date: -5d }] }
+
+# Staff tool get_passenger_details only; no belt agent can call it. Placeholder names, never real ones.
+passengers:
+  EKA4X2: { name: Test Passenger A, seat: 32K }
+  EKD5R8: { name: Test Passenger D, seat: 41C }

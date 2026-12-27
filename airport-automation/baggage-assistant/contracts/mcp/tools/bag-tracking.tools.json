@@ -1,0 +1,146 @@
+{
+  "$comment": "MCP tools/list for this system. Access rules in _meta['local.meridian/access'] (meaning: contracts/README.md, 'MCP tools'); scopes must match contracts/identity/scopes.yaml. Errors: ../tool-error.schema.json.",
+  "server": "bag-tracking",
+  "endpoint": "/bag-tracking/mcp",
+  "resource_server": "https://bag-tracking.meridian.local",
+  "tools": [
+    {
+      "name": "get_bag_journey",
+      "title": "Bag journey",
+      "description": "Tracking events for the passenger's bag, the latest one, and any exception. Needs a verified scan. Unknown tag: tool error not_found.",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "tag"
+        ],
+        "properties": {
+          "tag": {
+            "$ref": "../../tokens/scan-assertion.schema.json#/$defs/Claims/properties/tag"
+          }
+        }
+      },
+      "outputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "tag_suffix",
+          "events"
+        ],
+        "properties": {
+          "tag_suffix": {
+            "$ref": "../../shared/conversation.schema.yaml#/$defs/TagSuffix"
+          },
+          "events": {
+            "type": "array",
+            "maxItems": 20,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "at",
+                "station",
+                "event"
+              ],
+              "properties": {
+                "at": {
+                  "type": "string",
+                  "format": "date-time"
+                },
+                "station": {
+                  "$ref": "../../shared/conversation.schema.yaml#/$defs/AirportCode"
+                },
+                "event": {
+                  "enum": [
+                    "accepted",
+                    "loaded",
+                    "transferred",
+                    "arrived",
+                    "on_belt",
+                    "exception"
+                  ]
+                },
+                "flight": {
+                  "$ref": "../../shared/conversation.schema.yaml#/$defs/FlightNumber"
+                },
+                "container": {
+                  "type": "string",
+                  "maxLength": 12
+                }
+              }
+            }
+          },
+          "exception": {
+            "$ref": "../../shared/conversation.schema.yaml#/$defs/BagException"
+          }
+        }
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      },
+      "_meta": {
+        "local.meridian/access": {
+          "scope": "bag-events:read",
+          "class": "passenger",
+          "injected": [
+            "tag"
+          ],
+          "llm_selector": "bag"
+        }
+      }
+    },
+    {
+      "name": "list_bags_on_flight",
+      "title": "Bags on a flight",
+      "description": "Every tag on a flight. Staff only.",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "flight_no",
+          "date"
+        ],
+        "properties": {
+          "flight_no": {
+            "$ref": "../../shared/conversation.schema.yaml#/$defs/FlightNumber"
+          },
+          "date": {
+            "type": "string",
+            "format": "date"
+          }
+        }
+      },
+      "outputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "tags"
+        ],
+        "properties": {
+          "tags": {
+            "type": "array",
+            "maxItems": 1000,
+            "items": {
+              "$ref": "../../tokens/scan-assertion.schema.json#/$defs/Claims/properties/tag"
+            }
+          }
+        }
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      },
+      "_meta": {
+        "local.meridian/access": {
+          "scope": "flight-bags:read",
+          "class": "staff"
+        }
+      }
+    }
+  ]
+}

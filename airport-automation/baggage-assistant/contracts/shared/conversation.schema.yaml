@@ -1,0 +1,266 @@
+# Shared conversation schemas for the Meridian baggage assistant.
+#
+# One definition, referenced by:
+#   - contracts/http/belt-agent.openapi.yaml     (belt agent → kiosk-backend, SSE)
+#   - contracts/websocket/kiosk-session.asyncapi.yaml (kiosk-backend → kiosk app)
+#
+# Rules for this file (see guardrails/frozen-decisions.md):
+#   - Additive changes only: new optional fields, new card kinds. Never rename or remove.
+#   - Every card is a closed shape (additionalProperties: false). A field that isn't listed here
+#     can't reach the public screen.
+#   - Only JSON Schema keywords that work in both draft-07 (AsyncAPI) and 2020-12 (OpenAPI 3.1).
+
+$schema: 'https://json-schema.org/draft/2020-12/schema'
+$id: 'https://contracts.meridian.local/shared/conversation.schema.yaml'
+title: Meridian conversation shared schemas
+
+$defs:
+
+  # ---------- identifiers ----------
+  KioskId:
+    type: string
+    pattern: '^kiosk-belt-[0-9]{2}$'
+    examples: [kiosk-belt-07]
+  SessionId:
+    type: string
+    pattern: '^s-[A-Za-z0-9_-]{16,64}$'
+    description: Set by kiosk-backend when a session starts.
+    examples: [s-9fQ2xLmA7kWp3RtZ]
+  TurnId:
+    type: string
+    pattern: '^t-[A-Za-z0-9_-]{1,64}$'
+    description: Set by kiosk-backend; one per agent answer. The same value on the WebSocket and the belt agent API.
+    examples: [t-7]
+  RequestId:
+    type: string
+    pattern: '^r-[A-Za-z0-9_-]{1,64}$'
+    description: Set by the belt agent in `scan_required`; used unchanged by kiosk-backend and the kiosk.
+    examples: [r-3]
+  TagSuffix:
+    type: string
+    pattern: '^[0-9]{4}$'
+    description: The last four digits of a bag tag. The only part of a tag shown on screen, spoken, or given to the LLM.
+    examples: ['4821']
+
+  BeltNumber:
+    type: string
+    pattern: '^[1-9][0-9]?$'
+    description: Belt number without leading zero. Kiosk `kiosk-belt-NN` serves belt `int(NN)` (kiosk-belt-07 → "7").
+    examples: ['7']
+
+  AuthLevel:
+    type: string
+    enum: [anonymous, tag_verified]
+    description: |
+      `tag_verified` only after the identity provider accepted a kiosk-signed scan. For display;
+      access is decided by the delegated token's scopes, never by this value.
+
+  # ---------- replies ----------
+  ReplyKind:
+    type: string
+    enum: [answer, clarify, small_talk, out_of_scope, refusal, idle_prompt, greeting, goodbye]
+    description: |
+      `answer`…`refusal`: chosen by the belt agent's LLM, so can be wrong; display and counting only, never access.
+      `idle_prompt`, `greeting`, `goodbye`: written by kiosk-backend, never by the agent.
+      kiosk-backend ends a session after 3 `refusal` replies.
+
+  Suggestions:
+    type: array
+    maxItems: 3
+    description: Tap-to-ask buttons that steer back on topic. Masked like any outbound text.
+    items:
+      type: string
+      minLength: 1
+      maxLength: 60
+    examples: [['Where is my bag?', 'Which belt is my flight?']]
+
+  ScanReason:
+    type: string
+    enum: [bag_lookup, booking_lookup, report_lookup, another_bag, token_expired]
+    description: |
+      Why a scan is needed. Set by the agent's tool registry (code), never by the LLM.
+      `another_bag`: the session is verified, and the passenger asks about a further bag.
+      `token_expired`: a verified bag's delegated tokens expired; the request names that bag (`tag_suffix`).
+
+  # ---------- cards ----------
+  CardKind:
+    type: string
+    enum: [flight_belt, belt_status, bag_journey, checked_bags, delayed_report, directions, info]
+
+  Card:
+    type: object
+    description: |
+      A card for the screen. **Built by the agent's code from tool results, never written by the LLM.**
+      The LLM may only choose which card to show. `data` must match the shape for `kind`.
+      No names, no full tags, no contact details except public airport numbers. Free-text fields are masked
+      by kiosk-backend like any outbound text.
+    additionalProperties: false
+    required: [card_id, kind, title, data]
+    properties:
+      card_id:
+        type: string
+        pattern: '^c-[A-Za-z0-9_-]{1,64}$'
+        examples: [c-1]
+      kind:
+        $ref: '#/$defs/CardKind'
+      title:
+        type: string
+        minLength: 1
+        maxLength: 80
+      data:
+        type: object
+    allOf:
+      - if: { properties: { kind: { const: flight_belt } } }
+        then: { properties: { data: { $ref: '#/$defs/FlightBeltCardData' } } }
+      - if: { properties: { kind: { const: belt_status } } }
+        then: { properties: { data: { $ref: '#/$defs/BeltStatusCardData' } } }
+      - if: { properties: { kind: { const: bag_journey } } }
+        then: { properties: { data: { $ref: '#/$defs/BagJourneyCardData' } } }
+      - if: { properties: { kind: { const: checked_bags } } }
+        then: { properties: { data: { $ref: '#/$defs/CheckedBagsCardData' } } }
+      - if: { properties: { kind: { const: delayed_report } } }
+        then: { properties: { data: { $ref: '#/$defs/DelayedReportCardData' } } }
+      - if: { properties: { kind: { const: directions } } }
+        then: { properties: { data: { $ref: '#/$defs/DirectionsCardData' } } }
+      - if: { properties: { kind: { const: info } } }
+        then: { properties: { data: { $ref: '#/$defs/InfoCardData' } } }
+
+  FlightNumber:
+    type: string
+    pattern: '^[A-Z0-9]{2}[0-9]{1,4}[A-Z]?$'
+    examples: [EK650]
+  AirportCode:
+    type: string
+    pattern: '^[A-Z]{3}$'
+    examples: [DXB]
+  FlightStatus:
+    type: string
+    enum: [expected, landed, on_belt, finished, cancelled, diverted]
+
+  FlightBeltCardData:
+    type: object
+    additionalProperties: false
+    required: [flight, airline, origin, status]
+    properties:
+      flight: { $ref: '#/$defs/FlightNumber' }
+      airline: { type: string, maxLength: 60 }
+      origin: { type: string, maxLength: 60, description: Airport code or city. }
+      belt: { $ref: '#/$defs/BeltNumber', description: Absent until a belt is assigned. }
+      previous_belt: { $ref: '#/$defs/BeltNumber', description: Set when the flight moved belt. }
+      status: { $ref: '#/$defs/FlightStatus' }
+      first_bag_at: { type: string, format: date-time }
+
+  BeltStatusCardData:
+    type: object
+    additionalProperties: false
+    required: [belt, state, flights]
+    properties:
+      belt: { $ref: '#/$defs/BeltNumber' }
+      state: { type: string, enum: [idle, delivering, finished] }
+      flights:
+        type: array
+        maxItems: 6
+        items: { $ref: '#/$defs/FlightNumber' }
+      last_bag_at: { type: string, format: date-time }
+
+  BagException:
+    type: object
+    additionalProperties: false
+    required: [type]
+    properties:
+      type: { type: string, enum: [rush, missed_connection, offloaded, unknown] }
+      next_flight: { $ref: '#/$defs/FlightNumber' }
+      next_date: { type: string, format: date }
+
+  BagJourneyCardData:
+    type: object
+    additionalProperties: false
+    required: [tag_suffix, current, events]
+    description: '`current` is the latest event, derived by code.'
+    properties:
+      tag_suffix:
+        $ref: '#/$defs/TagSuffix'
+      current:
+        type: object
+        additionalProperties: false
+        required: [location, status]
+        properties:
+          location: { type: string, maxLength: 60 }
+          status: { type: string, maxLength: 40 }
+      events:
+        type: array
+        maxItems: 20
+        items:
+          type: object
+          additionalProperties: false
+          required: [at, location, event]
+          properties:
+            at: { type: string, format: date-time }
+            location: { type: string, maxLength: 60 }
+            event: { type: string, maxLength: 40 }
+            flight: { $ref: '#/$defs/FlightNumber' }
+      exception: { $ref: '#/$defs/BagException' }
+
+  CheckedBagsCardData:
+    type: object
+    additionalProperties: false
+    required: [tag_suffix, bags_on_booking, checked_to, through_checked]
+    properties:
+      tag_suffix: { $ref: '#/$defs/TagSuffix' }
+      bags_on_booking: { type: integer, minimum: 0, maximum: 20 }
+      checked_to: { $ref: '#/$defs/AirportCode' }
+      through_checked: { type: boolean }
+      legs:
+        type: array
+        maxItems: 6
+        items:
+          type: object
+          additionalProperties: false
+          required: [flight, from, to]
+          properties:
+            flight: { $ref: '#/$defs/FlightNumber' }
+            from: { $ref: '#/$defs/AirportCode' }
+            to: { $ref: '#/$defs/AirportCode' }
+            date: { type: string, format: date }
+
+  ReportReference:
+    type: string
+    pattern: '^[A-Z]{5}[0-9]{5}$'
+    description: Station (3) + airline (2) + 5 digits. Not personal data.
+
+  DelayedReportCardData:
+    type: object
+    additionalProperties: false
+    required: [tag_suffix, reference, status, created_at, next_step]
+    properties:
+      tag_suffix: { $ref: '#/$defs/TagSuffix' }
+      reference: { $ref: '#/$defs/ReportReference' }
+      status: { type: string, enum: [open, bag_located, out_for_delivery, delivered, closed] }
+      created_at: { type: string, format: date-time }
+      reflight:
+        type: object
+        additionalProperties: false
+        required: [flight]
+        properties:
+          flight: { $ref: '#/$defs/FlightNumber' }
+          date: { type: string, format: date }
+      delivery_eta: { type: string, format: date-time }
+      next_step: { type: string, maxLength: 200 }
+
+  DirectionsCardData:
+    type: object
+    additionalProperties: false
+    required: [place, description]
+    properties:
+      place: { type: string, maxLength: 60, examples: [Baggage services desk] }
+      description: { type: string, maxLength: 300 }
+      opening_hours: { type: string, maxLength: 60 }
+      phone: { type: string, maxLength: 20, description: "Public airport number only, from the tool result." }
+      map_ref: { type: string, pattern: '^map-[a-z0-9-]{1,36}$', description: ID of a map image bundled in the app. Never a URL. }
+
+  InfoCardData:
+    type: object
+    additionalProperties: false
+    required: [body]
+    properties:
+      body: { type: string, maxLength: 1000 }

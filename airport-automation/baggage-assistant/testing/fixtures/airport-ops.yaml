@@ -1,0 +1,71 @@
+# airport-ops: arrivals at Meridian (MRD), belts, airport information.
+# Times are offsets from now. Keys starting with _ are for matching only and are never returned.
+
+flights:
+  # P1, P2, P3, P10. Bags for tags A, B, D, E.
+  - { flight: EK650, airline: Emirates, _airline_code: EK, origin: Dubai, _origin_code: DXB,
+      scheduled_at: -55m, estimated_at: -45m, status: on_belt, belt: "7", first_bag_at: -15m }
+  # Rush bags B and H come on this one, outside the no-date window, so P2 has one match.
+  - { flight: EK652, airline: Emirates, _airline_code: EK, origin: Dubai, _origin_code: DXB,
+      scheduled_at: +13h, estimated_at: +13h, status: expected }
+  # Second flight on belt 7, bags not out yet. Tag I.
+  - { flight: TK1979, airline: Turkish Airlines, _airline_code: TK, origin: Istanbul, _origin_code: IST,
+      scheduled_at: -25m, estimated_at: -20m, status: landed, belt: "7", first_bag_at: +5m }
+  # P5: moved from belt 7 to belt 6.
+  - { flight: LH2326, airline: Lufthansa, _airline_code: LH, origin: Frankfurt, _origin_code: FRA,
+      scheduled_at: -30m, estimated_at: -25m, status: landed, belt: "6", previous_belt: "7", first_bag_at: +3m }
+  # P6: on belt 3. Tag F's first leg.
+  - { flight: SQ318, airline: Singapore Airlines, _airline_code: SQ, origin: Singapore, _origin_code: SIN,
+      scheduled_at: -1h10m, estimated_at: -1h, status: on_belt, belt: "3", first_bag_at: -30m }
+  # P7: landed, no belt yet. Tag L was offloaded from it.
+  - { flight: AF1680, airline: Air France, _airline_code: AF, origin: Paris, _origin_code: CDG,
+      scheduled_at: -15m, estimated_at: -10m, status: landed }
+  # Tag L's bag comes on this one tomorrow.
+  - { flight: AF1580, airline: Air France, _airline_code: AF, origin: Paris, _origin_code: CDG,
+      scheduled_at: +22h, estimated_at: +22h, status: expected }
+  # P8: same number today and yesterday, both in the no-date window. Tag C.
+  - { flight: QR011, airline: Qatar Airways, _airline_code: QR, origin: Doha, _origin_code: DOH,
+      scheduled_at: +2h, estimated_at: +2h10m, status: expected }
+  - { flight: QR011, airline: Qatar Airways, _airline_code: QR, origin: Doha, _origin_code: DOH,
+      scheduled_at: -21h, estimated_at: -20h50m, status: finished, belt: "2", first_bag_at: -20h30m }
+  # Belt 5 finished.
+  - { flight: EY017, airline: Etihad Airways, _airline_code: EY, origin: Abu Dhabi, _origin_code: AUH,
+      scheduled_at: -2h, estimated_at: -1h50m, status: finished, belt: "5", first_bag_at: -1h30m }
+  # P9: cancelled and diverted.
+  - { flight: KL1001, airline: KLM, _airline_code: KL, origin: Amsterdam, _origin_code: AMS,
+      scheduled_at: +1h, status: cancelled }
+  - { flight: BA680, airline: British Airways, _airline_code: BA, origin: London, _origin_code: LHR,
+      scheduled_at: -5m, status: diverted }
+
+# A belt lists the flights that have that belt and were scheduled in the last 12 h.
+belts:
+  - { belt: "1", state: idle, flights: [] }
+  - { belt: "2", state: idle, flights: [] }
+  - { belt: "3", state: delivering, flights: [SQ318], last_bag_at: -2m }
+  - { belt: "4", state: idle, flights: [] }
+  - { belt: "5", state: finished, flights: [EY017], last_bag_at: -40m }
+  - { belt: "6", state: idle, flights: [LH2326] }
+  - { belt: "7", state: delivering, flights: [EK650, TK1979], last_bag_at: -1m }
+  - { belt: "8", state: idle, flights: [] }
+
+# P4, C2. Phones are in the UK drama range (020 7946 0xxx, never assigned). kiosk-backend's demo
+# masking.public_numbers lists them (deployment/demo-and-production.md); others are removed from the screen.
+airport_info:
+  - { topic: baggage_office, place: Baggage Services, opening_hours: "Daily 05:00–24:00",
+      phone: "+44 20 7946 0100", map_ref: map-baggage-office,
+      description: "Arrivals hall, past belt 8, on the left before customs. Report delayed or damaged bags here." }
+  - { topic: lost_property, place: Lost Property, opening_hours: "Mon–Sat 08:00–18:00",
+      phone: "+44 20 7946 0110", map_ref: map-lost-property,
+      description: "Arrivals hall, next to the information desk. For items left on board or in the terminal." }
+  - { topic: oversized_baggage, place: Oversized Baggage, opening_hours: "Daily 05:00–24:00",
+      map_ref: map-oversized-baggage,
+      description: "Between belts 4 and 5. Pushchairs, bikes, sports equipment and large items arrive here." }
+  - { topic: customs, place: Customs, opening_hours: "Always open",
+      map_ref: map-customs,
+      description: "At the end of the baggage hall. Green channel for nothing to declare, red channel for goods to declare." }
+  - { topic: transport, place: Taxis and buses, opening_hours: "Always open",
+      map_ref: map-transport,
+      description: "Exit arrivals and turn right. The taxi rank is outside door 2, buses leave from door 4. Taxis can't be booked at this kiosk." }
+  - { topic: airline_desk, place: Airline desks, opening_hours: "Daily 05:00–23:00",
+      phone: "+44 20 7946 0120", map_ref: map-airline-desk,
+      description: "Arrivals hall, opposite belt 1. For cancelled or diverted flights and rebooking." }

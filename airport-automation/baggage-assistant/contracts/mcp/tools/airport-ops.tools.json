@@ -1,0 +1,302 @@
+{
+  "$comment": "MCP tools/list for this system. Access rules in _meta['local.meridian/access'] (meaning: contracts/README.md, 'MCP tools'); scopes must match contracts/identity/scopes.yaml. Errors: ../tool-error.schema.json.",
+  "server": "airport-ops",
+  "endpoint": "/airport-ops/mcp",
+  "resource_server": "https://airport-ops.meridian.local",
+  "tools": [
+    {
+      "name": "find_flight",
+      "title": "Find a flight",
+      "description": "Find an arriving flight and its baggage belt. Give flight_no, or airline and origin. Matching ignores case: origin is a city name or IATA airport code, airline a name or IATA code. With date: that day only. Without date: arrivals from 24 h ago to 12 h ahead (airport time), newest first; the same flight number can appear twice. No match: flights is empty.",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "flight_no": {
+            "$ref": "../../shared/conversation.schema.yaml#/$defs/FlightNumber"
+          },
+          "airline": {
+            "type": "string",
+            "maxLength": 60
+          },
+          "origin": {
+            "type": "string",
+            "maxLength": 60
+          },
+          "date": {
+            "type": "string",
+            "format": "date"
+          }
+        },
+        "anyOf": [
+          {
+            "required": [
+              "flight_no"
+            ]
+          },
+          {
+            "required": [
+              "airline",
+              "origin"
+            ]
+          }
+        ]
+      },
+      "outputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "flights"
+        ],
+        "properties": {
+          "flights": {
+            "type": "array",
+            "maxItems": 5,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "flight",
+                "airline",
+                "origin",
+                "scheduled_at",
+                "status"
+              ],
+              "properties": {
+                "flight": {
+                  "$ref": "../../shared/conversation.schema.yaml#/$defs/FlightNumber"
+                },
+                "airline": {
+                  "type": "string",
+                  "maxLength": 60
+                },
+                "origin": {
+                  "type": "string",
+                  "maxLength": 60
+                },
+                "scheduled_at": {
+                  "type": "string",
+                  "format": "date-time"
+                },
+                "estimated_at": {
+                  "type": "string",
+                  "format": "date-time"
+                },
+                "status": {
+                  "$ref": "../../shared/conversation.schema.yaml#/$defs/FlightStatus"
+                },
+                "belt": {
+                  "$ref": "../../shared/conversation.schema.yaml#/$defs/BeltNumber"
+                },
+                "previous_belt": {
+                  "$ref": "../../shared/conversation.schema.yaml#/$defs/BeltNumber"
+                },
+                "first_bag_at": {
+                  "type": "string",
+                  "format": "date-time"
+                }
+              }
+            }
+          }
+        }
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      },
+      "_meta": {
+        "local.meridian/access": {
+          "scope": "flights:read",
+          "class": "public"
+        }
+      }
+    },
+    {
+      "name": "get_belt_status",
+      "title": "Belt status",
+      "description": "Which flights are on a belt and whether bags are being delivered.",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "belt"
+        ],
+        "properties": {
+          "belt": {
+            "$ref": "../../shared/conversation.schema.yaml#/$defs/BeltNumber"
+          }
+        }
+      },
+      "outputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "belt",
+          "state",
+          "flights"
+        ],
+        "properties": {
+          "belt": {
+            "$ref": "../../shared/conversation.schema.yaml#/$defs/BeltNumber"
+          },
+          "state": {
+            "enum": [
+              "idle",
+              "delivering",
+              "finished"
+            ]
+          },
+          "flights": {
+            "type": "array",
+            "maxItems": 6,
+            "items": {
+              "$ref": "../../shared/conversation.schema.yaml#/$defs/FlightNumber"
+            }
+          },
+          "last_bag_at": {
+            "type": "string",
+            "format": "date-time"
+          }
+        }
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      },
+      "_meta": {
+        "local.meridian/access": {
+          "scope": "belts:read",
+          "class": "public"
+        }
+      }
+    },
+    {
+      "name": "get_airport_info",
+      "title": "Airport information",
+      "description": "Location and opening hours of a baggage-related place in the airport.",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "topic"
+        ],
+        "properties": {
+          "topic": {
+            "enum": [
+              "baggage_office",
+              "lost_property",
+              "oversized_baggage",
+              "customs",
+              "transport",
+              "airline_desk"
+            ]
+          }
+        }
+      },
+      "outputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "topic",
+          "place",
+          "description"
+        ],
+        "properties": {
+          "topic": {
+            "type": "string",
+            "maxLength": 40
+          },
+          "place": {
+            "type": "string",
+            "maxLength": 60
+          },
+          "description": {
+            "type": "string",
+            "maxLength": 300
+          },
+          "opening_hours": {
+            "type": "string",
+            "maxLength": 60
+          },
+          "phone": {
+            "type": "string",
+            "maxLength": 20,
+            "description": "The office's public number."
+          },
+          "map_ref": {
+            "type": "string",
+            "pattern": "^map-[a-z0-9-]{1,36}$"
+          }
+        }
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      },
+      "_meta": {
+        "local.meridian/access": {
+          "scope": "airport-info:read",
+          "class": "public"
+        }
+      }
+    },
+    {
+      "name": "announce_on_belt",
+      "title": "Announce on a belt",
+      "description": "Queue an announcement on a belt's display. Staff only.",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "belt",
+          "message"
+        ],
+        "properties": {
+          "belt": {
+            "$ref": "../../shared/conversation.schema.yaml#/$defs/BeltNumber"
+          },
+          "message": {
+            "type": "string",
+            "maxLength": 200,
+            "minLength": 1
+          }
+        }
+      },
+      "outputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "announcement_id",
+          "queued"
+        ],
+        "properties": {
+          "announcement_id": {
+            "type": "string",
+            "maxLength": 40
+          },
+          "queued": {
+            "const": true
+          }
+        }
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": false,
+        "openWorldHint": false
+      },
+      "_meta": {
+        "local.meridian/access": {
+          "scope": "belts:announce",
+          "class": "staff"
+        }
+      }
+    }
+  ]
+}

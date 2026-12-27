@@ -1,0 +1,1099 @@
+asyncapi: 3.0.0
+
+info:
+  title: Meridian kiosk session (WebSocket)
+  version: 1.0.0
+  description: |
+    The live connection between a belt kiosk (Android app) and kiosk-backend. One connection per kiosk,
+    one passenger session at a time. Text, cards, scan requests and session control travel here;
+    voice audio does not (it goes over WebRTC, see `contracts/http/kiosk-backend.openapi.yaml`).
+
+    This file describes **kiosk-backend**: `receive` = what the kiosk sends, `send` = what kiosk-backend sends.
+
+    ## Connection
+    - `wss://kiosk-backend.meridian.local:9443/v1/kiosks/{kioskId}/session`, **mutual TLS**. The certificate's CN/SAN
+      must equal `{kioskId}` (else close `4004`) and its **serial** must be the kiosk's current active certificate
+      (revoked or superseded serial at connect: `session.ended { kiosk_revoked }` if a session exists, then close `4001`).
+    - Revocation closes an open connection at once (`4001`). Rotation doesn't: the app connects with the new
+      certificate, and that connection replaces the old one (`4002`).
+    - Subprotocol `meridian.kiosk.v1` (header `Sec-WebSocket-Protocol`). Any other value: the upgrade is refused.
+    - One connection per kiosk. A new one (current serial) replaces the old: old gets `session.ended { replaced }`, close `4002`.
+    - A dropped connection ends the session. There is no resume.
+
+    ## Rules for both sides
+    - One text frame = one JSON envelope (`Envelope*` schemas). Binary frames: close `4003`. Kiosk frames ≤ 16 KiB.
+    - **kiosk-backend is strict:** a message not matching its schema gets `error { bad_message }` and is dropped;
+      5 in a session: close `4003`. Exception: a well-formed message with a stale or unknown `session_id` is
+      dropped silently (taps crossing `session.ended`).
+    - **The kiosk app is tolerant:** ignores unknown message types and fields.
+    - Additive changes only. A breaking change is a new subprotocol (`meridian.kiosk.v2`).
+    - Keep-alive: kiosk `ping` every 20 s; kiosk-backend answers `pong`. No `pong` within 10 s: the app treats the
+      connection as lost. Nothing from the kiosk for 60 s: close `4003`. `ping` is not passenger activity.
+    - Rate limits: passenger turns (`user.message` + final transcripts) ≤ 5 per 10 s; `voice.start` ≤ 3 per minute.
+      Over the limit: `error { rate_limited }`, message dropped. Kept per kiosk ID (so is the policy cooldown), not
+      per connection: a reconnect doesn't reset them.
+    - A turn ends with `agent.message` or `error`. Cards and scan messages of a turn come before its `agent.message`.
+      If the belt agent stops answering (no event for 45 s outside a scan wait, or its stream lost for 30 s),
+      kiosk-backend ends the turn with `error { agent_unavailable }`; idle timers then run as usual.
+
+    ## Screen and privacy
+    - **The app clears all passenger content** (transcript, cards, tag input) on `session.ended`, `session.reset`,
+      any close, and a lost connection. It never shows passenger content while disconnected. The same paths close
+      the WebRTC voice connection and the mic.
+    - **Idle (kiosk-backend's timers):** passenger activity = `user.message`, a counted final `voice.transcript`,
+      `scan.result`, `scan.cancel`, `voice.start`, `agent.stop`. Partials and uncounted finals are not activity.
+      20 s without activity: `agent.message { idle_prompt }` ("Are you still there?").
+      15 s more: `agent.message { goodbye }` ("Goodbye. Tap the screen to start a new conversation."), then
+      `session.ended { idle }` and close `1000`, sent when the goodbye has been spoken (at most 5 s; text: 5 s).
+      Input during the goodbye is dropped; the session ends anyway and the app shows "Tap to start".
+    - Timers pause while a turn runs or speech plays, and restart at 20 s when both end. They also pause while a
+      `scan.request` is open; if it expires, `idle_prompt` is sent only after the turn that handles the expiry ends.
+    - **Counted finals (voice):** a final is the passenger's whole turn, ended by silence (`voice.end_of_turn_ms`,
+      config, default 1000 ms), not each speech-to-text segment, so a pause inside a question doesn't split it.
+      It is a turn only with 1+ word at confidence ≥ `voice.min_confidence` (config, default 0.6, lowest segment;
+      tune with recorded hall audio). While speech plays, a turn is running, or a `scan.request` is open: 2+ words.
+      Shorter finals are dropped, so stray speech neither starts nor cancels a turn, nor withdraws a scan.
+    - Lines written by kiosk-backend (`greeting`, `idle_prompt`, `goodbye`) get turn IDs `t-kb-<n>`.
+    - **Known limit (out of scope):** someone arriving within 35 s of the last passenger, before the goodbye,
+      continues that session, including its verified bags. Bystander speech that passes the counted-final rule also
+      keeps a session alive. Worst case with an open scan: 120 s + the turn that handles the expiry (≤ 30 s) + 15 s. Only presence detection (e.g. a camera) would close this.
+    - After `session.ended { policy }` kiosk-backend refuses a new session on this kiosk for 30 s (`rate_limited`).
+      A `refusal` counts when its `agent.message` is sent, interrupted or not.
+      `session.ended { policy }` is sent once the third refusal has been spoken (at most 5 s; text: 5 s), like the
+      goodbye.
+
+    ## Tag limit (kiosk-backend; counters persisted across restarts)
+    - Per session: at most 3 distinct tags verified, and at most 3 failed scans (`invalid`).
+    - Per kiosk per hour: at most 20 failed scans and at most 60 distinct tags verified (config; alert at half).
+      A guessed well-formed tag verifies (the identity provider doesn't know which tags exist), so both are capped.
+    - Re-scanning an already verified tag (`token_expired`) doesn't count and isn't gated by the distinct-tag
+      limits. `expired`, `unavailable`, `scan.cancel` and `scan.withdrawn` don't count.
+    - `attempts_left` = the lower of the remaining distinct-tag and failed-scan allowances; for `token_expired`,
+      the failed-scan allowance only.
+
+    ## Masking (kiosk-backend; one masker for every path)
+    1. **Normalise** before matching: spoken digit words (`zero`…`nine`, `oh`, `double`, `triple`) → digits (`oh` → 0 only next to another digit or digit word); `plus` before a digit → `+`;
+       separators between digits (space, `-`, `.`, `/`, `,`, and the fillers `uh`, `um`, `er`, `erm`) removed;
+       punctuation right after a digit run removed.
+    2. **Inbound** (`user.message`, `voice.transcript` partial and final), before the screen or the agent:
+       - 10 digits starting 0–2 → `[TAG]`; other runs of 8+ digits → `[NUMBER]`; emails → `[EMAIL]`;
+         phone numbers → `[PHONE]`; passport and card numbers → `[ID]`.
+       - **Patterns**, whole tokens, after normalisation. Phone: 7–15 digits, optionally with a leading `+` /
+         country code (catches `+` and 7-digit forms; other 8+ digit runs are already `[NUMBER]`). Passport: 1–2
+         letters followed by 6–9 digits, or 9 alphanumerics with ≥ 5 digits and at least one letter. Card: 13–19
+         digits passing Luhn → `[ID]`. Spoken email: "<word> at <word> dot <word>" is turned into an address before
+         matching. Order, first match wins: email, card, `+` phone, tag, passport, `[NUMBER]`, 7-digit phone.
+       - **Partials:** any digit run of 3+ is shown as `•••` until the final arrives.
+       - **Finals:** matched as one text (all segments of the turn joined, then normalised). A final ending in a
+         digit run is held up to 1.5 s and joined with the next final, again while the joined text still ends in
+         digits (at most 3 finals), so a tag spoken across pauses is matched whole.
+    3. **Outbound** (`agent.delta`, `agent.message`, `suggestions`, `agent.status.label`, card free-text fields), before
+       the screen and speech: full tags → `…` + last 4; `[ID]` patterns (passport, card) removed; emails and phone numbers removed, except numbers on
+       kiosk-backend's allow-list (config `masking.public_numbers`, e.g. desk phones; kiosk-backend never sees tool results). Digit runs are buffered until complete, not just to a word boundary.
+    4. Names: best effort only. The real protection is that the systems return no names to the agent.
+    5. Nothing unmasked is sent on, stored or logged, except raw audio to the speech provider (Deepgram).
+       Only `redactions: [{ kind, count }]` records that something was masked.
+    - Logs may contain `type`, `id`, `session_id`, `turn_id`, reply `kind`, error `code`. Never `text`, `assertion`,
+      `voice_token`, `nonce` or card `data`.
+
+    ## Mapping from the belt agent's stream (`belt-agent.openapi.yaml`)
+    | SSE event | WebSocket | kiosk-backend adds |
+    |---|---|---|
+    | `status` | `agent.status` | masks `label` |
+    | `delta` | `agent.delta` | masks, buffers digit runs |
+    | `card` | `agent.card` | validates; drops a card that doesn't match; masks free text |
+    | `scan_required` | `scan.request`, or `scan.rejected { limit_reached }` | tag limit, `nonce`, `allow_manual` |
+    | `scan_verified` | `scan.accepted` | `attempts_left` |
+    | `scan_failed` | `scan.rejected { invalid \| unavailable }` | `wrong_kiosk` shown as `invalid` |
+    | `scan_withdrawn` | `scan.withdrawn` | |
+    | `message` | `agent.message` | masks; sets `spoken`, `redactions` |
+    | `error` | `error` | `system_unavailable`→`system_unavailable`; `llm_unavailable`, `turn_timeout`→`agent_unavailable`; `tool_denied`, `internal`→`internal` |
+    | `turn_done` | none | closes the turn |
+
+    `postScan` answered `409 no_pending_scan` (a scan crossing a new turn): `error { no_open_request }`.
+    kiosk-backend owns the scan expiry: at 120 s it sends `scan.rejected { expired }` and calls `cancelScan { expired }`.
+
+    ## Close codes
+    | Code | Meaning | App behaviour |
+    |---|---|---|
+    | `1000` | Normal close after `session.ended` | Welcome screen; reconnect at once |
+    | `1001` | kiosk-backend going away (restart) | Clear screen; reconnect |
+    | `4001` | Kiosk revoked, or certificate revoked/superseded | "Out of service"; needs an admin. Don't reconnect |
+    | `4002` | Replaced by another connection for this kiosk | Own superseded socket: ignore. Else "Out of service"; retry after 60 s |
+    | `4003` | Protocol error (bad frames, no keep-alive) | Clear screen; reconnect with backoff (1 s, 2 s, 4 s … max 60 s) |
+    | `4004` | Kiosk ID doesn't match the certificate | "Out of service"; needs an admin. Don't reconnect |
+    | other / no close | Connection lost | Clear screen; "Reconnecting…"; backoff as `4003` |
+
+    ## Message flows
+    1. **Typed public question:** `user.message` → `session.started` → `user.message.accepted` → `agent.status`
+       → `agent.delta`… → `agent.card { flight_belt }` → `agent.message { answer }`.
+    2. **Spoken:** `voice.start` → `voice.ready` → WebRTC → `voice.transcript { final: true }` → as above, `spoken: true`.
+    3. **Bag question:** … → `scan.request` → `scan.result` → `scan.accepted` → `agent.card { bag_journey }` → `agent.message`.
+    4. **Another bag:** `scan.request { reason: another_bag }`, within the limit. Each verified bag is named by `tag_suffix`.
+    5. **Scan problems:** `scan.cancel`; `scan.rejected { expired | invalid | limit_reached | unavailable }`;
+       `scan.withdrawn` when a new question, a barge-in or `session.reset` closes the request.
+    6. **Interruption:** a new `user.message`, 2+ spoken words during an answer, or `agent.stop` →
+       `agent.message { interrupted: true }`, then (except for `agent.stop`) the new turn. If the turn's
+       `agent.message` was already sent, speech stops and nothing more is sent. Barge-in layers: ADR 0007.
+    7. **Off-topic:** `agent.message { small_talk | out_of_scope, suggestions }`. 3 × `refusal` → `session.ended { policy }`.
+    8. **Inactivity:** `agent.message { idle_prompt }` → `agent.message { goodbye }` → `session.ended { idle }`.
+    9. **Done:** `session.end` → `session.ended { user }` → close `1000`.
+    10. **Failures:** `error { agent_unavailable }` (session stays open); agent restarted → `scan.withdrawn` (if open)
+        → `session.reset`; kiosk revoked → `session.ended { kiosk_revoked }` + close `4001`.
+
+defaultContentType: application/json
+
+servers:
+  kioskBackend:
+    host: kiosk-backend.meridian.local:9443
+    protocol: wss
+    description: kiosk-backend's mutual-TLS listener (the same one as `GET /v1/kiosks/{kioskId}/status`).
+    security:
+      - $ref: '#/components/securitySchemes/kioskMtls'
+
+channels:
+  kioskSession:
+    address: '/v1/kiosks/{kioskId}/session'
+    title: Kiosk session
+    servers:
+      - $ref: '#/servers/kioskBackend'
+    parameters:
+      kioskId:
+        description: The kiosk's ID, `kiosk-belt-NN`. Must equal the CN/SAN of the client certificate.
+        examples: [kiosk-belt-07]
+    bindings:
+      ws:
+        method: GET
+        headers:
+          type: object
+          required: [Sec-WebSocket-Protocol]
+          properties:
+            Sec-WebSocket-Protocol:
+              type: string
+              const: meridian.kiosk.v1
+        bindingVersion: 0.1.0
+    messages:
+      # kiosk → kiosk-backend
+      userMessage: { $ref: '#/components/messages/UserMessage' }
+      scanResult: { $ref: '#/components/messages/ScanResult' }
+      scanCancel: { $ref: '#/components/messages/ScanCancel' }
+      voiceStart: { $ref: '#/components/messages/VoiceStart' }
+      voiceStop: { $ref: '#/components/messages/VoiceStop' }
+      sessionEnd: { $ref: '#/components/messages/SessionEnd' }
+      agentStop: { $ref: '#/components/messages/AgentStop' }
+      ping: { $ref: '#/components/messages/Ping' }
+      # kiosk-backend → kiosk
+      pong: { $ref: '#/components/messages/Pong' }
+      sessionStarted: { $ref: '#/components/messages/SessionStarted' }
+      userMessageAccepted: { $ref: '#/components/messages/UserMessageAccepted' }
+      voiceReady: { $ref: '#/components/messages/VoiceReady' }
+      voiceTranscript: { $ref: '#/components/messages/VoiceTranscript' }
+      voiceStopped: { $ref: '#/components/messages/VoiceStopped' }
+      agentStatus: { $ref: '#/components/messages/AgentStatus' }
+      agentDelta: { $ref: '#/components/messages/AgentDelta' }
+      agentMessage: { $ref: '#/components/messages/AgentMessage' }
+      agentCard: { $ref: '#/components/messages/AgentCard' }
+      scanRequest: { $ref: '#/components/messages/ScanRequest' }
+      scanAccepted: { $ref: '#/components/messages/ScanAccepted' }
+      scanRejected: { $ref: '#/components/messages/ScanRejected' }
+      scanWithdrawn: { $ref: '#/components/messages/ScanWithdrawn' }
+      sessionReset: { $ref: '#/components/messages/SessionReset' }
+      error: { $ref: '#/components/messages/Error' }
+      sessionEnded: { $ref: '#/components/messages/SessionEnded' }
+
+operations:
+  receiveFromKiosk:
+    action: receive
+    title: Messages from the kiosk
+    channel:
+      $ref: '#/channels/kioskSession'
+    messages:
+      - $ref: '#/channels/kioskSession/messages/userMessage'
+      - $ref: '#/channels/kioskSession/messages/scanResult'
+      - $ref: '#/channels/kioskSession/messages/scanCancel'
+      - $ref: '#/channels/kioskSession/messages/voiceStart'
+      - $ref: '#/channels/kioskSession/messages/voiceStop'
+      - $ref: '#/channels/kioskSession/messages/sessionEnd'
+      - $ref: '#/channels/kioskSession/messages/agentStop'
+      - $ref: '#/channels/kioskSession/messages/ping'
+
+  sendToKiosk:
+    action: send
+    title: Messages to the kiosk
+    channel:
+      $ref: '#/channels/kioskSession'
+    messages:
+      - $ref: '#/channels/kioskSession/messages/pong'
+      - $ref: '#/channels/kioskSession/messages/sessionStarted'
+      - $ref: '#/channels/kioskSession/messages/userMessageAccepted'
+      - $ref: '#/channels/kioskSession/messages/voiceReady'
+      - $ref: '#/channels/kioskSession/messages/voiceTranscript'
+      - $ref: '#/channels/kioskSession/messages/voiceStopped'
+      - $ref: '#/channels/kioskSession/messages/agentStatus'
+      - $ref: '#/channels/kioskSession/messages/agentDelta'
+      - $ref: '#/channels/kioskSession/messages/agentMessage'
+      - $ref: '#/channels/kioskSession/messages/agentCard'
+      - $ref: '#/channels/kioskSession/messages/scanRequest'
+      - $ref: '#/channels/kioskSession/messages/scanAccepted'
+      - $ref: '#/channels/kioskSession/messages/scanRejected'
+      - $ref: '#/channels/kioskSession/messages/scanWithdrawn'
+      - $ref: '#/channels/kioskSession/messages/sessionReset'
+      - $ref: '#/channels/kioskSession/messages/error'
+      - $ref: '#/channels/kioskSession/messages/sessionEnded'
+
+components:
+
+  securitySchemes:
+    kioskMtls:
+      type: X509
+      description: |
+        Mutual TLS with the kiosk's device certificate, issued by kiosk-backend's internal CA at enrolment
+        (`POST /v1/kiosks/{kioskId}/mtls-certificates`). The private key is a non-exportable Android Keystore key.
+        Every certificate from that CA completes TLS; kiosk-backend then checks CN/SAN and serial (see "Connection"),
+        so a revoked or superseded certificate can be told: close `4001`.
+
+  correlationIds:
+    replyTo:
+      description: The `id` of the message this one answers.
+      location: '$message.payload#/reply_to'
+
+  messages:
+
+    # ===================== kiosk → kiosk-backend =====================
+
+    UserMessage:
+      name: user.message
+      title: Passenger typed a message
+      summary: |
+        Starts a session if there is none (then `session_id` is left out). Cancels an answer in progress.
+        kiosk-backend masks it before the agent sees it. The app shows the bubble as pending until
+        `user.message.accepted`, and removes it on an `error` with `reply_to` = this `id`.
+      payload: { $ref: '#/components/schemas/EnvelopeUserMessage' }
+      examples:
+        - name: first message
+          payload:
+            v: 1
+            type: user.message
+            id: u-1
+            ts: '2026-12-20T10:15:00Z'
+            payload: { text: Which belt is EK650 on? }
+
+    ScanResult:
+      name: scan.result
+      title: Signed scan of a bag tag
+      summary: |
+        Answers an open `scan.request`. kiosk-backend checks, before passing it on to the belt agent:
+        an open request with this `request_id`; the assertion's `nonce` equals that request's nonce; `iss` equals
+        this connection's kiosk ID; all checks in `scan-assertion.schema.json` (`checks.kiosk-backend`); `method: manual`
+        only if this kiosk's request had `allow_manual: true`. Failure: `scan.rejected { invalid }`; the request stays
+        open (same `request_id` and `nonce`) for a retry until expiry, `scan.cancel` or the failed-scan limit (then
+        `scan.rejected { limit_reached }` and `cancelScan { limit_reached }`). Request expired:
+        `scan.rejected { expired }`. No such request (never sent, withdrawn, answered): `error { no_open_request }`.
+        The tag is inside the signed assertion, never a plain field.
+      payload: { $ref: '#/components/schemas/EnvelopeScanResult' }
+      examples:
+        - name: scan
+          payload:
+            v: 1
+            type: scan.result
+            id: u-5
+            session_id: s-9fQ2xLmA7kWp3RtZ
+            ts: '2026-12-20T10:16:10Z'
+            payload: { request_id: r-3, assertion: eyJhbGciOiJFUzI1NiIsInR5cCI6Imtpb3NrLXNjYW4rand0In0.eyJ0YWciOiIuLi4ifQ.c2ln }
+
+    ScanCancel:
+      name: scan.cancel
+      title: Passenger closed the tag input
+      payload: { $ref: '#/components/schemas/EnvelopeScanCancel' }
+
+    VoiceStart:
+      name: voice.start
+      title: Passenger tapped the mic
+      summary: Starts a session if there is none. Answered with `voice.ready` or `error { voice_unavailable }`. While voice is already on, it replaces the connection; the old one is closed.
+      payload: { $ref: '#/components/schemas/EnvelopeVoiceStart' }
+
+    VoiceStop:
+      name: voice.stop
+      title: Passenger turned the mic off
+      summary: Answered with `voice.stopped { user }`. The session continues; `voice.start` again gets a new `voice.ready`.
+      payload: { $ref: '#/components/schemas/EnvelopeVoiceStop' }
+
+    SessionEnd:
+      name: session.end
+      title: Passenger tapped "Done"
+      payload: { $ref: '#/components/schemas/EnvelopeSessionEnd' }
+
+    AgentStop:
+      name: agent.stop
+      title: Passenger tapped "Stop"
+      summary: |
+        Shown while an answer is being written or spoken. kiosk-backend stops speech for that turn at once. If the
+        turn is still running, it cancels it (belt agent `cancelTurn`) and the answer ends with
+        `agent.message { interrupted: true }`. If its `agent.message` was already sent, nothing more is sent.
+        Ignored if nothing is running or playing. Passenger activity.
+      payload: { $ref: '#/components/schemas/EnvelopeAgentStop' }
+
+    Ping:
+      name: ping
+      title: Keep-alive
+      summary: Every 20 s. Not passenger activity.
+      payload: { $ref: '#/components/schemas/EnvelopePing' }
+
+    # ===================== kiosk-backend → kiosk =====================
+
+    Pong:
+      name: pong
+      title: Keep-alive answer
+      correlationId: { $ref: '#/components/correlationIds/replyTo' }
+      payload: { $ref: '#/components/schemas/EnvelopePong' }
+
+    SessionStarted:
+      name: session.started
+      title: A passenger session started
+      summary: The kiosk sends this `session_id` on every later message of the session.
+      correlationId: { $ref: '#/components/correlationIds/replyTo' }
+      payload: { $ref: '#/components/schemas/EnvelopeSessionStarted' }
+      examples:
+        - name: started
+          payload:
+            v: 1
+            type: session.started
+            id: m-1
+            session_id: s-9fQ2xLmA7kWp3RtZ
+            reply_to: u-1
+            ts: '2026-12-20T10:15:00Z'
+            payload: { auth_level: anonymous, limits: { tags_per_session: 3 } }
+
+    UserMessageAccepted:
+      name: user.message.accepted
+      title: The passenger's message, as kept
+      summary: The app replaces the typed bubble with `text_shown` (masked).
+      correlationId: { $ref: '#/components/correlationIds/replyTo' }
+      payload: { $ref: '#/components/schemas/EnvelopeUserMessageAccepted' }
+      examples:
+        - name: tag typed in chat
+          payload:
+            v: 1
+            type: user.message.accepted
+            id: m-2
+            session_id: s-9fQ2xLmA7kWp3RtZ
+            turn_id: t-2
+            reply_to: u-2
+            ts: '2026-12-20T10:15:40Z'
+            payload:
+              text_shown: 'Where is my bag [TAG]?'
+              redactions: [{ kind: bag_tag, count: 1 }]
+
+    VoiceReady:
+      name: voice.ready
+      title: Voice can connect
+      summary: |
+        The app passes `offer_url` and `voice_token` to the Pipecat Android SDK, and `ice_servers` to its ICE config.
+        The app never builds the URL itself.
+      correlationId: { $ref: '#/components/correlationIds/replyTo' }
+      payload: { $ref: '#/components/schemas/EnvelopeVoiceReady' }
+      examples:
+        - name: ready
+          payload:
+            v: 1
+            type: voice.ready
+            id: m-3
+            session_id: s-9fQ2xLmA7kWp3RtZ
+            reply_to: u-3
+            ts: '2026-12-20T10:15:05Z'
+            payload:
+              offer_url: 'https://kiosk-backend.meridian.local:8443/v1/kiosks/kiosk-belt-07/sessions/s-9fQ2xLmA7kWp3RtZ/voice/offer'
+              voice_token: vt_Qm9vZ2xlIGRvZXNudCBrbm93
+              expires_in_s: 60
+              ice_servers: [{ urls: ['stun:turn.meridian.local:3478'] }]
+
+    VoiceTranscript:
+      name: voice.transcript
+      title: What the passenger said
+      summary: |
+        Masked (see "Masking"). Partials (`final: false`) are display only; the app replaces the partial with the same
+        `utterance_id` and drops a partial with no final after 5 s. Only `final: true` is a passenger turn, and it
+        carries the new `turn_id`. `final: true` is sent once per user turn (the passenger stopped speaking: see
+        "Counted finals"), with every speech-to-text segment of that turn joined; segments before it go out as partials.
+      payload: { $ref: '#/components/schemas/EnvelopeVoiceTranscript' }
+
+    VoiceStopped:
+      name: voice.stopped
+      title: Voice ended
+      summary: The session continues in text. The voice connection and its `voice_token` are closed; a later `voice.start` gets a new one.
+      payload: { $ref: '#/components/schemas/EnvelopeVoiceStopped' }
+
+    AgentStatus:
+      name: agent.status
+      title: What the agent is doing
+      payload: { $ref: '#/components/schemas/EnvelopeAgentStatus' }
+
+    AgentDelta:
+      name: agent.delta
+      title: A piece of the answer
+      summary: Masked; sent at word boundaries, so a number split across pieces is masked whole.
+      payload: { $ref: '#/components/schemas/EnvelopeAgentDelta' }
+
+    AgentMessage:
+      name: agent.message
+      title: The final text of a turn
+      summary: Replaces the pieces shown so far. Ends the turn (cards of the turn come before it).
+      payload: { $ref: '#/components/schemas/EnvelopeAgentMessage' }
+      examples:
+        - name: off-topic
+          payload:
+            v: 1
+            type: agent.message
+            id: m-9
+            session_id: s-9fQ2xLmA7kWp3RtZ
+            turn_id: t-4
+            ts: '2026-12-20T10:17:02Z'
+            payload:
+              text: "I can't book taxis, but the taxi rank is outside door 3. Can I help with your bags?"
+              kind: out_of_scope
+              spoken: false
+              suggestions: ['Where is my bag?', 'Which belt is my flight?']
+
+    AgentCard:
+      name: agent.card
+      title: A card for the screen
+      summary: Fixed card kinds with closed shapes; the app draws them. kiosk-backend drops a card that doesn't match.
+      payload: { $ref: '#/components/schemas/EnvelopeAgentCard' }
+      examples:
+        - name: flight belt
+          payload:
+            v: 1
+            type: agent.card
+            id: m-5
+            session_id: s-9fQ2xLmA7kWp3RtZ
+            turn_id: t-1
+            ts: '2026-12-20T10:15:03Z'
+            payload:
+              card_id: c-1
+              kind: flight_belt
+              title: EK650 from Dubai
+              data: { flight: EK650, airline: Emirates, origin: DXB, belt: '7', status: on_belt, first_bag_at: '2026-12-20T10:12:00Z' }
+
+    ScanRequest:
+      name: scan.request
+      title: Ask the passenger to scan a bag tag
+      summary: |
+        Enables the tag input: scanner always; typed entry only if `allow_manual` (false in production, true in the
+        demo build). The kiosk puts `nonce` into the signed scan. Sent only if the tag limit allows; otherwise
+        `scan.rejected { limit_reached }` with no `request_id`.
+      payload: { $ref: '#/components/schemas/EnvelopeScanRequest' }
+      examples:
+        - name: bag lookup
+          payload:
+            v: 1
+            type: scan.request
+            id: m-6
+            session_id: s-9fQ2xLmA7kWp3RtZ
+            turn_id: t-2
+            ts: '2026-12-20T10:16:00Z'
+            payload: { request_id: r-3, nonce: Zk3pQ8vN2mLx7RtYw4sBcA, reason: bag_lookup, expires_in_s: 120, attempts_left: 3, allow_manual: false }
+
+    ScanAccepted:
+      name: scan.accepted
+      title: The scan is genuine
+      summary: |
+        Sent only after the belt agent's `scan_verified` (the identity provider accepted the scan).
+        "No bag found" is a normal agent answer, not a rejection.
+      payload: { $ref: '#/components/schemas/EnvelopeScanAccepted' }
+
+    ScanRejected:
+      name: scan.rejected
+      title: The scan wasn't accepted
+      summary: |
+        `expired`: the request timed out. `invalid`: a check failed (kiosk-backend's, the agent's or the identity
+        provider's); the app isn't told which. After kiosk-backend's checks fail the request stays open; after the
+        agent's or the identity provider's it is closed and the turn ends. `limit_reached`: no tag attempts left (no `request_id` if no request
+        was opened). `unavailable`: the identity provider couldn't be reached; the attempt isn't counted.
+      payload: { $ref: '#/components/schemas/EnvelopeScanRejected' }
+
+    ScanWithdrawn:
+      name: scan.withdrawn
+      title: The scan request is closed
+      summary: The app closes the tag input. The attempt isn't counted. A `scan.result` for it gets `error { no_open_request }`.
+      payload: { $ref: '#/components/schemas/EnvelopeScanWithdrawn' }
+
+    SessionReset:
+      name: session.reset
+      title: The agent lost the session
+      summary: |
+        History and verified bags are gone. Open scan requests were withdrawn first (`scan.withdrawn`). The app clears
+        the screen; the session continues as anonymous.
+      payload: { $ref: '#/components/schemas/EnvelopeSessionReset' }
+
+    Error:
+      name: error
+      title: Something went wrong
+      summary: The session stays open unless `session.ended` follows.
+      correlationId: { $ref: '#/components/correlationIds/replyTo' }
+      payload: { $ref: '#/components/schemas/EnvelopeError' }
+
+    SessionEnded:
+      name: session.ended
+      title: The session is over
+      summary: The app clears the screen. Followed by close `1000`, except `replaced` (`4002`) and `kiosk_revoked` (`4001`).
+      payload: { $ref: '#/components/schemas/EnvelopeSessionEnded' }
+
+  schemas:
+
+    # ---------- envelope fields ----------
+    V:
+      type: integer
+      const: 1
+      description: Protocol version. Changes only with a new subprotocol.
+    MessageId:
+      type: string
+      pattern: '^[A-Za-z0-9_-]{1,64}$'
+      description: Unique per message within a connection, set by the sender.
+    Timestamp:
+      type: string
+      format: date-time
+      description: Sender's time, UTC.
+    SessionId:
+      $ref: '../shared/conversation.schema.yaml#/$defs/SessionId'
+    TurnId:
+      $ref: '../shared/conversation.schema.yaml#/$defs/TurnId'
+    RequestId:
+      $ref: '../shared/conversation.schema.yaml#/$defs/RequestId'
+    Empty:
+      type: object
+      additionalProperties: false
+      properties: {}
+    Redactions:
+      type: array
+      maxItems: 10
+      description: What kiosk-backend masked in this message's text. Never the original value.
+      items:
+        type: object
+        additionalProperties: false
+        required: [kind, count]
+        properties:
+          kind:
+            type: string
+            enum: [bag_tag, number, phone, email, passport, card_number, name]
+          count:
+            type: integer
+            minimum: 1
+
+    # ---------- kiosk → kiosk-backend ----------
+    EnvelopeUserMessage:
+      type: object
+      additionalProperties: false
+      required: [v, type, id, ts, payload]
+      properties:
+        v: { $ref: '#/components/schemas/V' }
+        type: { const: user.message }
+        id: { $ref: '#/components/schemas/MessageId' }
+        session_id: { $ref: '#/components/schemas/SessionId' }
+        ts: { $ref: '#/components/schemas/Timestamp' }
+        payload:
+          type: object
+          additionalProperties: false
+          required: [text]
+          properties:
+            text: { type: string, minLength: 1, maxLength: 2000 }
+
+    EnvelopeScanResult:
+      type: object
+      additionalProperties: false
+      required: [v, type, id, session_id, ts, payload]
+      properties:
+        v: { $ref: '#/components/schemas/V' }
+        type: { const: scan.result }
+        id: { $ref: '#/components/schemas/MessageId' }
+        session_id: { $ref: '#/components/schemas/SessionId' }
+        ts: { $ref: '#/components/schemas/Timestamp' }
+        payload:
+          type: object
+          additionalProperties: false
+          required: [request_id, assertion]
+          properties:
+            request_id: { $ref: '#/components/schemas/RequestId' }
+            assertion:
+              type: string
+              maxLength: 4096
+              pattern: '^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$'
+              description: |
+                The signed scan, compact JWS (`typ: kiosk-scan+jwt`, ES256), claims in
+                `contracts/tokens/scan-assertion.schema.json`. Passed on to the belt agent byte for byte. Never logged.
+
+    EnvelopeScanCancel:
+      type: object
+      additionalProperties: false
+      required: [v, type, id, session_id, ts, payload]
+      properties:
+        v: { $ref: '#/components/schemas/V' }
+        type: { const: scan.cancel }
+        id: { $ref: '#/components/schemas/MessageId' }
+        session_id: { $ref: '#/components/schemas/SessionId' }
+        ts: { $ref: '#/components/schemas/Timestamp' }
+        payload:
+          type: object
+          additionalProperties: false
+          required: [request_id]
+          properties:
+            request_id: { $ref: '#/components/schemas/RequestId' }
+
+    EnvelopeVoiceStart:
+      type: object
+      additionalProperties: false
+      required: [v, type, id, ts, payload]
+      properties:
+        v: { $ref: '#/components/schemas/V' }
+        type: { const: voice.start }
+        id: { $ref: '#/components/schemas/MessageId' }
+        session_id: { $ref: '#/components/schemas/SessionId' }
+        ts: { $ref: '#/components/schemas/Timestamp' }
+        payload: { $ref: '#/components/schemas/Empty' }
+
+    EnvelopeVoiceStop:
+      type: object
+      additionalProperties: false
+      required: [v, type, id, session_id, ts, payload]
+      properties:
+        v: { $ref: '#/components/schemas/V' }
+        type: { const: voice.stop }
+        id: { $ref: '#/components/schemas/MessageId' }
+        session_id: { $ref: '#/components/schemas/SessionId' }
+        ts: { $ref: '#/components/schemas/Timestamp' }
+        payload: { $ref: '#/components/schemas/Empty' }
+
+    EnvelopeSessionEnd:
+      type: object
+      additionalProperties: false
+      required: [v, type, id, session_id, ts, payload]
+      properties:
+        v: { $ref: '#/components/schemas/V' }
+        type: { const: session.end }
+        id: { $ref: '#/components/schemas/MessageId' }
+        session_id: { $ref: '#/components/schemas/SessionId' }
+        ts: { $ref: '#/components/schemas/Timestamp' }
+        payload:
+          type: object
+          additionalProperties: false
+          required: [reason]
+          properties:
+            reason: { const: user }
+
+    EnvelopeAgentStop:
+      type: object
+      additionalProperties: false
+      required: [v, type, id, session_id, turn_id, ts, payload]
+      properties:
+        v: { $ref: '#/components/schemas/V' }
+        type: { const: agent.stop }
+        id: { $ref: '#/components/schemas/MessageId' }
+        session_id: { $ref: '#/components/schemas/SessionId' }
+        turn_id:
+          $ref: '#/components/schemas/TurnId'
+          description: The turn to stop; a stale `turn_id` is ignored.
+        ts: { $ref: '#/components/schemas/Timestamp' }
+        payload: { $ref: '#/components/schemas/Empty' }
+
+    EnvelopePing:
+      type: object
+      additionalProperties: false
+      required: [v, type, id, ts, payload]
+      properties:
+        v: { $ref: '#/components/schemas/V' }
+        type: { const: ping }
+        id: { $ref: '#/components/schemas/MessageId' }
+        session_id: { $ref: '#/components/schemas/SessionId' }
+        ts: { $ref: '#/components/schemas/Timestamp' }
+        payload: { $ref: '#/components/schemas/Empty' }
+
+    # ---------- kiosk-backend → kiosk ----------
+    EnvelopePong:
+      type: object
+      additionalProperties: false
+      required: [v, type, id, reply_to, ts, payload]
+      properties:
+        v: { $ref: '#/components/schemas/V' }
+        type: { const: pong }
+        id: { $ref: '#/components/schemas/MessageId' }
+        session_id: { $ref: '#/components/schemas/SessionId' }
+        reply_to: { $ref: '#/components/schemas/MessageId' }
+        ts: { $ref: '#/components/schemas/Timestamp' }
+        payload: { $ref: '#/components/schemas/Empty' }
+
+    EnvelopeSessionStarted:
+      type: object
+      additionalProperties: false
+      required: [v, type, id, session_id, reply_to, ts, payload]
+      properties:
+        v: { $ref: '#/components/schemas/V' }
+        type: { const: session.started }
+        id: { $ref: '#/components/schemas/MessageId' }
+        session_id: { $ref: '#/components/schemas/SessionId' }
+        reply_to:
+          $ref: '#/components/schemas/MessageId'
+          description: The `user.message` or `voice.start` that started the session.
+        ts: { $ref: '#/components/schemas/Timestamp' }
+        payload:
+          type: object
+          additionalProperties: false
+          required: [auth_level, limits]
+          properties:
+            auth_level: { const: anonymous }
+            limits:
+              type: object
+              additionalProperties: false
+              required: [tags_per_session]
+              properties:
+                tags_per_session: { type: integer, minimum: 0, examples: [3] }
+
+    EnvelopeUserMessageAccepted:
+      type: object
+      additionalProperties: false
+      required: [v, type, id, session_id, turn_id, reply_to, ts, payload]
+      properties:
+        v: { $ref: '#/components/schemas/V' }
+        type: { const: user.message.accepted }
+        id: { $ref: '#/components/schemas/MessageId' }
+        session_id: { $ref: '#/components/schemas/SessionId' }
+        turn_id:
+          $ref: '#/components/schemas/TurnId'
+          description: The turn this message starts.
+        reply_to: { $ref: '#/components/schemas/MessageId' }
+        ts: { $ref: '#/components/schemas/Timestamp' }
+        payload:
+          type: object
+          additionalProperties: false
+          required: [text_shown]
+          properties:
+            text_shown: { type: string, minLength: 1, maxLength: 2000 }
+            redactions: { $ref: '#/components/schemas/Redactions' }
+
+    EnvelopeVoiceReady:
+      type: object
+      additionalProperties: false
+      required: [v, type, id, session_id, reply_to, ts, payload]
+      properties:
+        v: { $ref: '#/components/schemas/V' }
+        type: { const: voice.ready }
+        id: { $ref: '#/components/schemas/MessageId' }
+        session_id: { $ref: '#/components/schemas/SessionId' }
+        reply_to: { $ref: '#/components/schemas/MessageId' }
+        ts: { $ref: '#/components/schemas/Timestamp' }
+        payload:
+          type: object
+          additionalProperties: false
+          required: [offer_url, voice_token, expires_in_s, ice_servers]
+          properties:
+            offer_url:
+              type: string
+              format: uri
+              pattern: '^https://'
+            voice_token:
+              type: string
+              minLength: 22
+              maxLength: 512
+              description: "Opaque. Sent as `Authorization: Bearer` on the offer and its PATCH calls. Never logged."
+            expires_in_s:
+              type: integer
+              minimum: 1
+              maximum: 120
+              description: Time left to make the offer.
+            ice_servers:
+              type: array
+              maxItems: 4
+              description: Passed to the SDK's ICE config. Empty = same network, no STUN/TURN.
+              items:
+                type: object
+                additionalProperties: false
+                required: [urls]
+                properties:
+                  urls:
+                    type: array
+                    minItems: 1
+                    items: { type: string, pattern: '^(stun|turn|turns):' }
+                  username: { type: string }
+                  credential: { type: string, description: Short-lived TURN credential. Never logged. }
+
+    EnvelopeVoiceTranscript:
+      type: object
+      additionalProperties: false
+      required: [v, type, id, session_id, ts, payload]
+      properties:
+        v: { $ref: '#/components/schemas/V' }
+        type: { const: voice.transcript }
+        id: { $ref: '#/components/schemas/MessageId' }
+        session_id: { $ref: '#/components/schemas/SessionId' }
+        turn_id:
+          $ref: '#/components/schemas/TurnId'
+          description: Present only when `final` is true; the turn this transcript starts.
+        ts: { $ref: '#/components/schemas/Timestamp' }
+        payload:
+          type: object
+          additionalProperties: false
+          required: [utterance_id, text, final]
+          properties:
+            utterance_id: { type: string, pattern: '^u-[A-Za-z0-9_-]{1,64}$' }
+            text: { type: string, maxLength: 2000 }
+            final: { type: boolean }
+            redactions: { $ref: '#/components/schemas/Redactions' }
+
+    EnvelopeVoiceStopped:
+      type: object
+      additionalProperties: false
+      required: [v, type, id, session_id, ts, payload]
+      properties:
+        v: { $ref: '#/components/schemas/V' }
+        type: { const: voice.stopped }
+        id: { $ref: '#/components/schemas/MessageId' }
+        session_id: { $ref: '#/components/schemas/SessionId' }
+        reply_to: { $ref: '#/components/schemas/MessageId' }
+        ts: { $ref: '#/components/schemas/Timestamp' }
+        payload:
+          type: object
+          additionalProperties: false
+          required: [reason]
+          properties:
+            reason: { type: string, enum: [user, idle, error] }
+
+    EnvelopeAgentStatus:
+      type: object
+      additionalProperties: false
+      required: [v, type, id, session_id, turn_id, ts, payload]
+      properties:
+        v: { $ref: '#/components/schemas/V' }
+        type: { const: agent.status }
+        id: { $ref: '#/components/schemas/MessageId' }
+        session_id: { $ref: '#/components/schemas/SessionId' }
+        turn_id: { $ref: '#/components/schemas/TurnId' }
+        ts: { $ref: '#/components/schemas/Timestamp' }
+        payload:
+          type: object
+          additionalProperties: false
+          required: [state]
+          properties:
+            state: { type: string, enum: [working, idle] }
+            label: { type: string, maxLength: 80, examples: [Checking bag tracking…] }
+
+    EnvelopeAgentDelta:
+      type: object
+      additionalProperties: false
+      required: [v, type, id, session_id, turn_id, ts, payload]
+      properties:
+        v: { $ref: '#/components/schemas/V' }
+        type: { const: agent.delta }
+        id: { $ref: '#/components/schemas/MessageId' }
+        session_id: { $ref: '#/components/schemas/SessionId' }
+        turn_id: { $ref: '#/components/schemas/TurnId' }
+        ts: { $ref: '#/components/schemas/Timestamp' }
+        payload:
+          type: object
+          additionalProperties: false
+          required: [text]
+          properties:
+            text: { type: string, minLength: 1, maxLength: 500 }
+            redactions: { $ref: '#/components/schemas/Redactions' }
+
+    EnvelopeAgentMessage:
+      type: object
+      additionalProperties: false
+      required: [v, type, id, session_id, turn_id, ts, payload]
+      properties:
+        v: { $ref: '#/components/schemas/V' }
+        type: { const: agent.message }
+        id: { $ref: '#/components/schemas/MessageId' }
+        session_id: { $ref: '#/components/schemas/SessionId' }
+        turn_id: { $ref: '#/components/schemas/TurnId' }
+        ts: { $ref: '#/components/schemas/Timestamp' }
+        payload:
+          type: object
+          additionalProperties: false
+          required: [text, kind, spoken]
+          properties:
+            text: { type: string, maxLength: 2000 }
+            kind: { $ref: '../shared/conversation.schema.yaml#/$defs/ReplyKind' }
+            spoken:
+              type: boolean
+              description: True if Pipecat is speaking this answer (voice is on).
+            interrupted:
+              type: boolean
+              default: false
+              description: |
+                The passenger asked something new before this answer finished. `text` is approximately what was
+                shown or spoken so far (speech has sentence-level timing only).
+            suggestions: { $ref: '../shared/conversation.schema.yaml#/$defs/Suggestions' }
+            redactions: { $ref: '#/components/schemas/Redactions' }
+
+    EnvelopeAgentCard:
+      type: object
+      additionalProperties: false
+      required: [v, type, id, session_id, turn_id, ts, payload]
+      properties:
+        v: { $ref: '#/components/schemas/V' }
+        type: { const: agent.card }
+        id: { $ref: '#/components/schemas/MessageId' }
+        session_id: { $ref: '#/components/schemas/SessionId' }
+        turn_id: { $ref: '#/components/schemas/TurnId' }
+        ts: { $ref: '#/components/schemas/Timestamp' }
+        payload: { $ref: '../shared/conversation.schema.yaml#/$defs/Card' }
+
+    EnvelopeScanRequest:
+      type: object
+      additionalProperties: false
+      required: [v, type, id, session_id, turn_id, ts, payload]
+      properties:
+        v: { $ref: '#/components/schemas/V' }
+        type: { const: scan.request }
+        id: { $ref: '#/components/schemas/MessageId' }
+        session_id: { $ref: '#/components/schemas/SessionId' }
+        turn_id: { $ref: '#/components/schemas/TurnId' }
+        ts: { $ref: '#/components/schemas/Timestamp' }
+        payload:
+          type: object
+          additionalProperties: false
+          required: [request_id, nonce, reason, expires_in_s, attempts_left, allow_manual]
+          properties:
+            request_id: { $ref: '#/components/schemas/RequestId' }
+            tag_suffix:
+              $ref: '../shared/conversation.schema.yaml#/$defs/TagSuffix'
+              description: For `token_expired`, the bag to scan again.
+            allow_manual:
+              type: boolean
+              description: Typed entry allowed. Always false in production.
+            nonce:
+              type: string
+              minLength: 22
+              maxLength: 64
+              pattern: '^[A-Za-z0-9_-]+$'
+              description: Single use, tied to this request. Goes into the scan's `nonce` claim. Never logged.
+            reason: { $ref: '../shared/conversation.schema.yaml#/$defs/ScanReason' }
+            expires_in_s: { type: integer, minimum: 1, maximum: 120 }
+            attempts_left: { type: integer, minimum: 1 }
+
+    EnvelopeScanAccepted:
+      type: object
+      additionalProperties: false
+      required: [v, type, id, session_id, turn_id, reply_to, ts, payload]
+      properties:
+        v: { $ref: '#/components/schemas/V' }
+        type: { const: scan.accepted }
+        id: { $ref: '#/components/schemas/MessageId' }
+        session_id: { $ref: '#/components/schemas/SessionId' }
+        turn_id: { $ref: '#/components/schemas/TurnId' }
+        reply_to: { $ref: '#/components/schemas/MessageId' }
+        ts: { $ref: '#/components/schemas/Timestamp' }
+        payload:
+          type: object
+          additionalProperties: false
+          required: [request_id, auth_level, tag_suffix, attempts_left]
+          properties:
+            request_id: { $ref: '#/components/schemas/RequestId' }
+            auth_level: { const: tag_verified }
+            tag_suffix: { $ref: '../shared/conversation.schema.yaml#/$defs/TagSuffix' }
+            attempts_left: { type: integer, minimum: 0 }
+
+    EnvelopeScanRejected:
+      type: object
+      additionalProperties: false
+      required: [v, type, id, session_id, turn_id, ts, payload]
+      properties:
+        v: { $ref: '#/components/schemas/V' }
+        type: { const: scan.rejected }
+        id: { $ref: '#/components/schemas/MessageId' }
+        session_id: { $ref: '#/components/schemas/SessionId' }
+        turn_id: { $ref: '#/components/schemas/TurnId' }
+        reply_to:
+          $ref: '#/components/schemas/MessageId'
+          description: The `scan.result`, if there was one (none for `expired` and `limit_reached`).
+        ts: { $ref: '#/components/schemas/Timestamp' }
+        payload:
+          type: object
+          additionalProperties: false
+          required: [reason, attempts_left]
+          properties:
+            request_id:
+              $ref: '#/components/schemas/RequestId'
+              description: Absent for `limit_reached` when no request was opened.
+            reason: { type: string, enum: [expired, invalid, limit_reached, unavailable] }
+            attempts_left: { type: integer, minimum: 0 }
+
+    EnvelopeScanWithdrawn:
+      type: object
+      additionalProperties: false
+      required: [v, type, id, session_id, ts, payload]
+      properties:
+        v: { $ref: '#/components/schemas/V' }
+        type: { const: scan.withdrawn }
+        id: { $ref: '#/components/schemas/MessageId' }
+        session_id: { $ref: '#/components/schemas/SessionId' }
+        turn_id: { $ref: '#/components/schemas/TurnId' }
+        ts: { $ref: '#/components/schemas/Timestamp' }
+        payload:
+          type: object
+          additionalProperties: false
+          required: [request_id, reason]
+          properties:
+            request_id: { $ref: '#/components/schemas/RequestId' }
+            reason: { type: string, enum: [superseded, interrupted, session_reset, agent_cancelled] }
+
+    EnvelopeSessionReset:
+      type: object
+      additionalProperties: false
+      required: [v, type, id, session_id, ts, payload]
+      properties:
+        v: { $ref: '#/components/schemas/V' }
+        type: { const: session.reset }
+        id: { $ref: '#/components/schemas/MessageId' }
+        session_id: { $ref: '#/components/schemas/SessionId' }
+        ts: { $ref: '#/components/schemas/Timestamp' }
+        payload:
+          type: object
+          additionalProperties: false
+          required: [auth_level, reason]
+          properties:
+            auth_level: { const: anonymous }
+            reason: { const: agent_restarted }
+
+    EnvelopeError:
+      type: object
+      additionalProperties: false
+      required: [v, type, id, ts, payload]
+      properties:
+        v: { $ref: '#/components/schemas/V' }
+        type: { const: error }
+        id: { $ref: '#/components/schemas/MessageId' }
+        session_id: { $ref: '#/components/schemas/SessionId' }
+        turn_id: { $ref: '#/components/schemas/TurnId' }
+        reply_to: { $ref: '#/components/schemas/MessageId' }
+        ts: { $ref: '#/components/schemas/Timestamp' }
+        payload:
+          type: object
+          additionalProperties: false
+          required: [code, message, retryable]
+          properties:
+            code:
+              type: string
+              enum: [agent_unavailable, system_unavailable, voice_unavailable, rate_limited, bad_message, no_open_request, internal]
+              description: The app branches on this, never on `message`.
+            message:
+              type: string
+              maxLength: 200
+              description: A fixed, passenger-safe sentence for the code. Never an internal error, a stack trace or a system's text.
+            retryable: { type: boolean }
+
+    EnvelopeSessionEnded:
+      type: object
+      additionalProperties: false
+      required: [v, type, id, session_id, ts, payload]
+      properties:
+        v: { $ref: '#/components/schemas/V' }
+        type: { const: session.ended }
+        id: { $ref: '#/components/schemas/MessageId' }
+        session_id: { $ref: '#/components/schemas/SessionId' }
+        reply_to: { $ref: '#/components/schemas/MessageId' }
+        ts: { $ref: '#/components/schemas/Timestamp' }
+        payload:
+          type: object
+          additionalProperties: false
+          required: [reason]
+          properties:
+            reason: { type: string, enum: [user, idle, policy, replaced, kiosk_revoked, error] }

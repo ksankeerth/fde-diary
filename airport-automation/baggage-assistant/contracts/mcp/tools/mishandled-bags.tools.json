@@ -1,0 +1,205 @@
+{
+  "$comment": "MCP tools/list for this system. Access rules in _meta['local.meridian/access'] (meaning: contracts/README.md, 'MCP tools'); scopes must match contracts/identity/scopes.yaml. Errors: ../tool-error.schema.json.",
+  "server": "mishandled-bags",
+  "endpoint": "/mishandled-bags/mcp",
+  "resource_server": "https://mishandled-bags.meridian.local",
+  "tools": [
+    {
+      "name": "get_delayed_bag_report",
+      "title": "Delayed bag report",
+      "description": "Status of the delayed-bag report for the passenger's bag. Needs a verified scan. Known tag, no report: found false. Unknown tag: tool error not_found.",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "tag"
+        ],
+        "properties": {
+          "tag": {
+            "$ref": "../../tokens/scan-assertion.schema.json#/$defs/Claims/properties/tag"
+          }
+        }
+      },
+      "outputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "found",
+          "tag_suffix"
+        ],
+        "properties": {
+          "found": {
+            "type": "boolean"
+          },
+          "tag_suffix": {
+            "$ref": "../../shared/conversation.schema.yaml#/$defs/TagSuffix"
+          },
+          "report": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "reference",
+              "status",
+              "created_at",
+              "next_step"
+            ],
+            "properties": {
+              "reference": {
+                "$ref": "../../shared/conversation.schema.yaml#/$defs/ReportReference"
+              },
+              "status": {
+                "enum": [
+                  "open",
+                  "bag_located",
+                  "out_for_delivery",
+                  "delivered",
+                  "closed"
+                ]
+              },
+              "created_at": {
+                "type": "string",
+                "format": "date-time"
+              },
+              "reflight": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "flight",
+                  "date"
+                ],
+                "properties": {
+                  "flight": {
+                    "$ref": "../../shared/conversation.schema.yaml#/$defs/FlightNumber"
+                  },
+                  "date": {
+                    "type": "string",
+                    "format": "date"
+                  }
+                }
+              },
+              "delivery_eta": {
+                "type": "string",
+                "format": "date-time"
+              },
+              "next_step": {
+                "type": "string",
+                "maxLength": 200
+              }
+            }
+          }
+        }
+      },
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+      },
+      "_meta": {
+        "local.meridian/access": {
+          "scope": "bag-reports:read",
+          "class": "passenger",
+          "injected": [
+            "tag"
+          ],
+          "llm_selector": "bag"
+        }
+      }
+    },
+    {
+      "name": "create_delayed_bag_report",
+      "title": "Create delayed bag report",
+      "description": "Open a delayed-bag report. Staff only in this version.",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "tag",
+          "delivery_address"
+        ],
+        "properties": {
+          "tag": {
+            "$ref": "../../tokens/scan-assertion.schema.json#/$defs/Claims/properties/tag"
+          },
+          "contact_phone": {
+            "type": "string",
+            "maxLength": 20
+          },
+          "contact_email": {
+            "type": "string",
+            "maxLength": 100
+          },
+          "delivery_address": {
+            "type": "string",
+            "maxLength": 300
+          }
+        }
+      },
+      "outputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "reference"
+        ],
+        "properties": {
+          "reference": {
+            "$ref": "../../shared/conversation.schema.yaml#/$defs/ReportReference"
+          }
+        }
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": false,
+        "openWorldHint": false
+      },
+      "_meta": {
+        "local.meridian/access": {
+          "scope": "bag-reports:create",
+          "class": "staff"
+        }
+      }
+    },
+    {
+      "name": "close_report",
+      "title": "Close a report",
+      "description": "Close a delayed-bag report. Staff only.",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "report_ref"
+        ],
+        "properties": {
+          "report_ref": {
+            "$ref": "../../shared/conversation.schema.yaml#/$defs/ReportReference"
+          }
+        }
+      },
+      "outputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "closed"
+        ],
+        "properties": {
+          "closed": {
+            "const": true
+          }
+        }
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": true,
+        "idempotentHint": true,
+        "openWorldHint": false
+      },
+      "_meta": {
+        "local.meridian/access": {
+          "scope": "bag-reports:manage",
+          "class": "staff"
+        }
+      }
+    }
+  ]
+}

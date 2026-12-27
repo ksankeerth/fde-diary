@@ -1,0 +1,16 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://contracts.meridian.local/mcp/tool-error.schema.json",
+  "title": "MCP tool error (structuredContent of a result with isError: true)",
+  "description": "Denials and failures found by the system after the gateway let the call through. Gateway denials stay HTTP (401, 403 insufficient_scope). Never contains the token, the tag or internal error text.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["code", "retryable"],
+  "properties": {
+    "code": {
+      "enum": ["not_delegated", "binding_mismatch", "tag_mismatch", "not_found", "invalid_argument", "unavailable"],
+      "description": "not_delegated: passenger tool without a delegated token. binding_mismatch: idp and client_id are different belts. tag_mismatch: argument tag differs from the token's, or the token has none. not_found: no data for this tag (a normal answer for the agent)."
+    },
+    "retryable": { "type": "boolean" }
+  }
+}

@@ -1,0 +1,98 @@
+# Single source of scopes, roles and grants. Identity provider config, gateway policies (mcp-authz),
+# tool definitions and startup checks are derived from or tested against this file.
+# Change = review trigger. Additive only; never rename a scope.
+#
+# Classes:
+#   public     agent's own token (client_credentials). No passenger proof.
+#   passenger  delegated token only (token exchange of a kiosk scan). One passenger's bag.
+#   staff      never granted to a belt agent or a kiosk mapping.
+#   service    service-to-service calls inside the platform.
+#   admin      a person, via authorization code + PKCE.
+
+version: 1
+
+resource_servers:
+  airport-ops:      https://airport-ops.meridian.local
+  airline-dcs:      https://airline-dcs.meridian.local
+  bag-tracking:     https://bag-tracking.meridian.local
+  mishandled-bags:  https://mishandled-bags.meridian.local
+  belt-agent-NN:    https://belt-agent-NN.meridian.local   # one per belt; KB's token for belt 7 is refused by belt 6
+  kiosk-backend:    https://kiosk-backend.meridian.local
+
+scopes:
+  # ---- airport-ops ----
+  flights:read:        { rs: airport-ops,     class: public,    tools: [find_flight] }
+  belts:read:          { rs: airport-ops,     class: public,    tools: [get_belt_status] }
+  airport-info:read:   { rs: airport-ops,     class: public,    tools: [get_airport_info] }
+  belts:announce:      { rs: airport-ops,     class: staff,     tools: [announce_on_belt] }
+  # ---- airline-dcs ----
+  booking-bags:read:   { rs: airline-dcs,     class: passenger, tools: [get_checked_bags] }
+  passengers:read:     { rs: airline-dcs,     class: staff,     tools: [get_passenger_details] }
+  # ---- bag-tracking ----
+  bag-events:read:     { rs: bag-tracking,    class: passenger, tools: [get_bag_journey] }
+  flight-bags:read:    { rs: bag-tracking,    class: staff,     tools: [list_bags_on_flight] }
+  # ---- mishandled-bags ----
+  bag-reports:read:    { rs: mishandled-bags, class: passenger, tools: [get_delayed_bag_report] }
+  bag-reports:create:  { rs: mishandled-bags, class: staff,     tools: [create_delayed_bag_report] }
+  bag-reports:manage:  { rs: mishandled-bags, class: staff,     tools: [close_report] }
+  # ---- platform ----
+  agent:converse:      { rs: belt-agent-NN,   class: service,   note: kiosk-backend → belt agent API }
+  kiosk:enroll:        { rs: kiosk-backend,   class: admin,     note: kiosk admin screen (enrol, rotate, revoke) }
+
+# Who holds what. "grants" lists scopes; each must exist above with the allowed class.
+grants:
+  role/baggage-agent:
+    holders: [baggage-agent-belt-06, baggage-agent-belt-07]
+    allowed_class: public
+    scopes: [flights:read, belts:read, airport-info:read]
+
+  mapping/verified-passenger:
+    on: every kiosk trusted issuer (kiosk-belt-NN)
+    rule: { claim: kiosk, operator: equals, value: kiosk-belt-NN }   # any tag from this kiosk (tested 2026-12-26)
+    allowed_class: passenger
+    scopes: [booking-bags:read, bag-events:read, bag-reports:read]
+    note: For external subjects the IdP issues requested ∩ resource server ∩ this mapping. The agent's role is not applied (tested 2026-12-20).
+
+  role/kiosk-backend:
+    holders: [kiosk-backend]
+    allowed_class: service
+    scopes: [agent:converse]
+
+  role/kiosk-admin:
+    holders: [people: belt admins]
+    allowed_class: admin
+    scopes: [kiosk:enroll]
+
+  role/baggage-staff:
+    holders: [people: baggage services staff]   # later post; no staff console in the demo
+    allowed_class: staff
+    scopes: [belts:announce, passengers:read, flight-bags:read, bag-reports:create, bag-reports:manage]
+
+# Grant types per client. Anything not listed is disabled in the IdP.
+clients:
+  baggage-agent-belt-NN:
+    auth: private_key_jwt
+    grants: [client_credentials, urn:ietf:params:oauth:grant-type:token-exchange]
+    accepts_subject_issuer: kiosk-belt-NN   # same belt only; checked by agent and systems (idp ↔ client_id)
+    token: { accessToken: { userConfig: { attributes: [tag, method], validityPeriod: 300 }, clientConfig: { attributes: [sub_type], validityPeriod: 900 } } }   # userConfig tested 2026-12-26; clientConfig: live check L-16
+  kiosk-backend:
+    auth: private_key_jwt
+    grants: [client_credentials]
+    token: { accessToken: { clientConfig: { validityPeriod: 900 } } }   # live check L-16
+  kiosk-app:
+    auth: none (public client, PKCE)
+    grants: [authorization_code]
+    redirect_uri: com.meridian.kiosk:/oauth2redirect
+
+# Must always hold. Checked in CI against this file and the IdP export; the belt agent checks 1 and 2 at startup.
+invariants:
+  - 1. role/baggage-agent holds public scopes only.
+  - 2. mapping/verified-passenger holds passenger scopes only.
+  - 3. No staff scope in any grant except role/baggage-staff.
+  - 4. Token exchange is enabled only for baggage-agent-belt-NN clients.
+  - 5. Passenger tools require, at the gateway, the scope and grant_type = token-exchange.
+  - 6. Every tool in contracts/mcp/tools has exactly one scope here, and every scope with tools names them.
+  - 7. Every scope's rs matches the system that serves its tools.
+  - 8. Every tool at the gateway has a client_id allowlist (mcp-authz claim rule); a disabled agent is removed from it.
+  - 9. IdP server.security.jwks_cache_ttl <= 60 s (= kiosk JWKS max-age).
+  - 10. Gateway log-message: payload false; excludeHeaders includes authorization and x-forwarded-authorization; analytics off.

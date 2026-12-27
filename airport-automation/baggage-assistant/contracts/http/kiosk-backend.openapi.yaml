@@ -1,0 +1,903 @@
+openapi: 3.1.0
+info:
+  title: kiosk-backend API
+  version: 0.1.0
+  summary: HTTP API of kiosk-backend, the airport's server for all baggage-belt kiosks.
+  description: |
+    Meridian is a fictional airport. This file is the source of truth for kiosk-backend's HTTP API.
+    Design documents link here; they don't restate it.
+
+    **Three kinds of caller**
+    - **Public:** anyone, normal TLS. Bootstrap config, the kiosks' public signing keys (read by the
+      identity provider), health.
+    - **Admin:** a belt admin signed in on the kiosk's admin screen, normal TLS, a bearer token from the
+      identity provider with scope `kiosk:enroll`.
+    - **Kiosk runtime:** the enrolled kiosk, mutual TLS with its device certificate. The passenger
+      session WebSocket (`/v1/kiosks/{kioskId}/session`) is a runtime endpoint too; it's specified in
+      `contracts/websocket/kiosk-session.asyncapi.yaml`, not here.
+    - **Voice:** the Pipecat Android SDK, normal TLS, a short-lived `voice_token` (decision: the SDK
+      can't present a client certificate).
+
+    **Two listeners.** Mutual TLS is decided during the TLS handshake, before the path is known, so the
+    mutual-TLS endpoints are served on their own port. Everything else is on the normal-TLS port.
+
+    **Rules for changing this file**
+    - Add fields and endpoints; never rename or remove them within `v1`.
+    - Unknown fields must be ignored by readers.
+    - Any change to security schemes, scopes or identity claims needs architect review.
+  license:
+    name: Apache-2.0
+    identifier: Apache-2.0
+
+# Default for every operation: admin token required. An operation is public only if it says
+# `security: []` explicitly, so a new endpoint that forgets its security block fails closed.
+security:
+  - adminBearer: ['kiosk:enroll']
+
+servers:
+  - url: https://kiosk-backend.meridian.local:8443
+    description: Normal TLS. Public, admin and voice endpoints.
+  - url: https://kiosk-backend.meridian.local:9443
+    description: Mutual TLS (device certificate required). Kiosk runtime endpoints and the session WebSocket.
+
+tags:
+  - name: public
+    description: No authentication.
+  - name: admin
+    description: Kiosk enrolment and key management, from the kiosk's admin screen.
+  - name: runtime
+    description: The enrolled kiosk, over mutual TLS.
+  - name: voice
+    description: WebRTC signalling for a session's voice connection (Pipecat SmallWebRTC).
+
+paths:
+
+  /healthz:
+    get:
+      tags: [public]
+      operationId: getHealth
+      summary: Liveness.
+      security: []
+      responses:
+        '200':
+          description: The service is running.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status]
+                properties:
+                  status:
+                    type: string
+                    const: ok
+
+  /v1/kiosk-config:
+    get:
+      tags: [public]
+      operationId: getKioskConfig
+      summary: Bootstrap settings for a kiosk app on first run.
+      description: |
+        Called before any login, right after the admin enters the kiosk-backend URL. Contains no secrets.
+        The app must check kiosk-backend's TLS certificate before trusting this response
+        (production: the airport's CA built into the app).
+      security: []
+      responses:
+        '200':
+          description: Bootstrap settings.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/KioskConfig'
+
+  /v1/kiosks/{kioskId}/jwks.json:
+    get:
+      tags: [public]
+      operationId: getKioskJwks
+      summary: The kiosk's active public signing keys.
+      description: |
+        Read by the identity provider to verify signed bag tag scans from this kiosk.
+        During a rotation both the old and the new key are listed. A revoked kiosk returns an empty key
+        list, so its scans stop verifying.
+
+        Caching: `Cache-Control: max-age=60`. The identity provider caches JWKS separately
+        (`server.security.jwks_cache_ttl`, default 300 s, set to 60 s) and doesn't refetch on an unknown
+        `kid` (tested 2026-12-26). So a new key verifies only after up to max-age + cache TTL, and a removed
+        key keeps verifying that long.
+      security: []
+      parameters:
+        - $ref: '#/components/parameters/KioskId'
+      responses:
+        '200':
+          description: A JWK Set (RFC 7517).
+          headers:
+            Cache-Control:
+              description: "`public, max-age=60`"
+              schema:
+                type: string
+          content:
+            application/jwk-set+json:
+              schema:
+                $ref: '#/components/schemas/JwkSet'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /v1/belts:
+    get:
+      tags: [admin]
+      operationId: listBelts
+      summary: Belts, and whether each already has an active kiosk.
+      security:
+        - adminBearer: ['kiosk:enroll']
+      responses:
+        '200':
+          description: All belts.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [belts]
+                properties:
+                  belts:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/Belt'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+
+  /v1/kiosks:
+    post:
+      tags: [admin]
+      operationId: createKiosk
+      summary: Create the kiosk for a belt.
+      description: |
+        One kiosk per belt. Each enrolment (one tablet) has its own certificates and keys.
+        - Belt has an `active` or `revoked` kiosk: `409`, unless `replace` is true. Replace revokes the old
+          enrolment by certificate serial and `kid` (its connections close with `4001`, its keys leave the JWKS),
+          and starts a new enrolment in `pending`.
+        - Belt has a `pending` kiosk: returns it (`200`), so an abandoned enrolment can be retried.
+
+        The kiosk ID is derived from the belt (`belt-07` → `kiosk-belt-07`) and is stable: a replacement
+        kiosk gets the same ID, so the identity provider's trusted issuer doesn't change.
+      security:
+        - adminBearer: ['kiosk:enroll']
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateKioskRequest'
+      responses:
+        '200':
+          description: The belt's kiosk was already `pending`; returned unchanged.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Kiosk'
+        '201':
+          description: Kiosk created, in state `pending` until its certificate and signing key are registered.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Kiosk'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+
+  /v1/kiosks/{kioskId}:
+    get:
+      tags: [admin]
+      operationId: getKiosk
+      summary: Kiosk state, certificate and signing keys.
+      security:
+        - adminBearer: ['kiosk:enroll']
+      parameters:
+        - $ref: '#/components/parameters/KioskId'
+      responses:
+        '200':
+          description: The kiosk.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Kiosk'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /v1/kiosks/{kioskId}/mtls-certificates:
+    post:
+      tags: [admin]
+      operationId: issueMtlsCertificate
+      summary: Issue the kiosk's device certificate from a CSR (first time and rotation).
+      description: |
+        The CSR is generated and signed in Android Keystore, which proves the app holds the private key.
+        **kiosk-backend sets the certificate's identity itself** (subject CN and SAN = `kioskId`) and
+        ignores the CSR's subject, so a kiosk can't ask for another kiosk's identity.
+
+        On rotation, issuing a new certificate supersedes the previous one (no new connections with it); the
+        app connects with the new one straight away, replacing the old connection (`4002`). Revoke closes at once.
+
+        When the kiosk has both a certificate and a signing key past its `usable_from`, it moves from `pending` to
+        `active` automatically (no approval step).
+      security:
+        - adminBearer: ['kiosk:enroll']
+      parameters:
+        - $ref: '#/components/parameters/KioskId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [csr]
+              additionalProperties: false
+              properties:
+                csr:
+                  type: string
+                  description: PKCS#10 certificate signing request, PEM. EC P-256 key.
+                  examples: ["-----BEGIN CERTIFICATE REQUEST-----\nMIIB...\n-----END CERTIFICATE REQUEST-----"]
+      responses:
+        '201':
+          description: Certificate issued.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/IssuedCertificate'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+
+  /v1/kiosks/{kioskId}/nonce:
+    get:
+      tags: [admin]
+      operationId: getKeyProofNonce
+      summary: A one-time nonce for the signing-key proof of possession.
+      security:
+        - adminBearer: ['kiosk:enroll']
+      parameters:
+        - $ref: '#/components/parameters/KioskId'
+      responses:
+        '200':
+          description: A fresh nonce. Single use, short-lived.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [nonce, expires_in_s]
+                properties:
+                  nonce:
+                    type: string
+                    minLength: 22
+                    description: At least 128 bits of randomness, base64url.
+                  expires_in_s:
+                    type: integer
+                    examples: [120]
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /v1/kiosks/{kioskId}/signing-keys:
+    post:
+      tags: [admin]
+      operationId: registerSigningKey
+      summary: Register a new scan-signing public key (first time and rotation).
+      description: |
+        The app sends the public key and a proof: a short JWT signed with the **new** private key over a
+        nonce from `/nonce`. kiosk-backend checks the proof against the submitted key.
+
+        kiosk-backend assigns the `kid` (the RFC 7638 JWK thumbprint) and publishes the key in the
+        kiosk's JWKS. At most two keys are in the JWKS at once (old and new during a rotation).
+
+        The new key may sign scans only from `usable_from` = registration + JWKS max-age + the identity
+        provider's cache TTL (120 s with the configured values). Until then the app keeps signing with the old key.
+      security:
+        - adminBearer: ['kiosk:enroll']
+      parameters:
+        - $ref: '#/components/parameters/KioskId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RegisterSigningKeyRequest'
+      responses:
+        '201':
+          description: Key registered and published.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SigningKey'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+
+  /v1/kiosks/{kioskId}/signing-keys/{kid}/retire:
+    post:
+      tags: [admin]
+      operationId: retireSigningKey
+      summary: Finish a rotation by removing the old key from the JWKS.
+      description: |
+        The key becomes `retiring`: no new scans may use it, but it stays in the JWKS for 150 s (scan lifetime
+        + skew) so scans already signed still verify; then `retired`. `409` if it's the last key in state `active`;
+        a `retiring` key doesn't count (`last_signing_key`; revoke the kiosk instead) or the new key isn't usable yet (`key_not_usable_yet`).
+        The app also retires any leftover key at the next admin sign-in.
+      security:
+        - adminBearer: ['kiosk:enroll']
+      parameters:
+        - $ref: '#/components/parameters/KioskId'
+        - name: kid
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Key retired.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SigningKey'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+
+  /v1/kiosks/{kioskId}/revoke:
+    post:
+      tags: [admin]
+      operationId: revokeKiosk
+      summary: Revoke the kiosk.
+      description: |
+        Revokes the current enrolment: its certificates (by serial) are refused, its keys leave the JWKS,
+        and its open sessions end (WebSocket close code 4001). Not reversible for that tablet; the belt needs
+        a new enrolment (`POST /v1/kiosks` with `replace: true`).
+      security:
+        - adminBearer: ['kiosk:enroll']
+      parameters:
+        - $ref: '#/components/parameters/KioskId'
+      responses:
+        '200':
+          description: Kiosk revoked.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Kiosk'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /v1/kiosks/{kioskId}/status:
+    get:
+      tags: [runtime]
+      operationId: getKioskStatus
+      summary: The kiosk's own status. The app checks it at start, on every reconnect, every 24 h, and when the admin screen opens.
+      description: |
+        Served on the mutual-TLS listener. `kioskId` must match the identity in the device certificate
+        (`403` otherwise).
+
+        The TLS layer accepts any certificate issued by kiosk-backend's CA, including a revoked one, so
+        that a revoked kiosk can still be told it's revoked. **Status is decided by the certificate serial:**
+        a serial that isn't the current enrolment's active certificate (revoked, or superseded by a
+        replacement or rotation) gets `state: REVOKED`, and every other runtime endpoint refuses it.
+
+        The app also compares `certificate_not_after` with its clock: an expired certificate shows
+        "Out of service" without retrying.
+      servers:
+        - url: https://kiosk-backend.meridian.local:9443
+      security:
+        - kioskMtls: []
+      parameters:
+        - $ref: '#/components/parameters/KioskId'
+      responses:
+        '200':
+          description: Status.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/KioskStatus'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+
+  /v1/kiosks/{kioskId}/sessions/{sessionId}/voice/offer:
+    post:
+      tags: [voice]
+      operationId: postVoiceOffer
+      summary: Start the session's voice connection (WebRTC offer → answer).
+      description: |
+        Called by the Pipecat Android SDK (SmallWebRTC transport) with the `offer_url` and `voice_token`
+        from the WebSocket message `voice.ready`. The request body shape is fixed by the SDK.
+
+        Rules:
+        - the session is active and belongs to this kiosk;
+        - one voice connection per session: a second offer gets `409`, unless `restart_pc` is true for
+          the same `pc_id` (accepted with the same `voice_token` while that connection exists);
+        - a reused `voice_token` gets `409`; a token for another session or kiosk, or an expired one, `401`.
+          Pipecat's own `400` for a second connection is converted to `409`;
+        - `voice.start` while voice is on replaces the connection: the old one is closed;
+        - the `voice_token` must be used for the offer within its lifetime (about 60 s); after the offer
+          it is tied to the returned `pc_id` and accepted only for that connection's PATCH and restart calls;
+        - `voice.stop`, `voice.stopped` or the connection closing ends the connection and its token; a new
+          `voice.start` gets a new `voice.ready` (new token, new `pc_id`).
+
+        Creates the session's Pipecat pipeline and returns the SDP answer.
+      security:
+        - voiceToken: []
+      parameters:
+        - $ref: '#/components/parameters/KioskId'
+        - $ref: '#/components/parameters/SessionId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/VoiceOfferRequest'
+      responses:
+        '200':
+          description: SDP answer.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/VoiceOfferResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+    patch:
+      tags: [voice]
+      operationId: patchVoiceIceCandidates
+      summary: Trickle ICE candidates for the session's voice connection.
+      description: |
+        Sent by the SDK (transport 1.2.0+) to the same URL as the offer, with the same headers, in
+        batches of about 200 ms. Passed to Pipecat's `handle_patch_request`.
+      security:
+        - voiceToken: []
+      parameters:
+        - $ref: '#/components/parameters/KioskId'
+        - $ref: '#/components/parameters/SessionId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/IceCandidatesRequest'
+      responses:
+        '204':
+          description: Candidates accepted.
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+components:
+
+  securitySchemes:
+    adminBearer:
+      type: oauth2
+      description: |
+        An access token from the identity provider, for a belt admin signed in with authorization code +
+        PKCE in the kiosk app. kiosk-backend validates signature, `iss`, `aud`
+        (`https://kiosk-backend.meridian.local`), expiry and scope. It never accepts tokens for another
+        audience.
+      flows:
+        authorizationCode:
+          authorizationUrl: https://thunderid.meridian.local/oauth2/authorize
+          tokenUrl: https://thunderid.meridian.local/oauth2/token
+          scopes:
+            kiosk:enroll: Enrol a kiosk and manage its keys.
+    kioskMtls:
+      type: mutualTLS
+      description: |
+        The kiosk's device certificate, issued by kiosk-backend's internal CA. The kiosk identity is the
+        certificate's subject CN / SAN, and must equal `kioskId` in the path.
+    voiceToken:
+      type: http
+      scheme: bearer
+      description: |
+        Opaque, short-lived token from the WebSocket message `voice.ready`. Tied to one kiosk and one
+        session; after the offer, also to one `pc_id`. Never logged.
+
+  parameters:
+    KioskId:
+      name: kioskId
+      in: path
+      required: true
+      schema:
+        $ref: '#/components/schemas/KioskId'
+    SessionId:
+      name: sessionId
+      in: path
+      required: true
+      schema:
+        $ref: '#/components/schemas/SessionId'
+
+  responses:
+    BadRequest:
+      description: The request is malformed or fails validation.
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    Unauthorized:
+      description: Missing or invalid credentials. The body never says which check failed.
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    Forbidden:
+      description: Valid credentials, but not allowed (missing scope, or the kiosk doesn't match the certificate).
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    NotFound:
+      description: No such resource, or not visible to this caller (the same answer for both).
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    Conflict:
+      description: The request conflicts with the current state (e.g. the belt already has an active kiosk).
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+
+  schemas:
+
+    KioskId:
+      type: string
+      pattern: '^kiosk-belt-[0-9]{2}$'
+      examples: [kiosk-belt-07]
+    BeltId:
+      type: string
+      pattern: '^belt-[0-9]{2}$'
+      examples: [belt-07]
+    SessionId:
+      type: string
+      pattern: '^s-[A-Za-z0-9_-]{16,64}$'
+      description: Random, set by kiosk-backend. Carries no meaning.
+      examples: [s-9fQ2xLmA7kWp3RtZ]
+
+    KioskConfig:
+      type: object
+      required: [api_version, issuer, client_id, redirect_uri, admin_scope]
+      properties:
+        api_version:
+          type: string
+          examples: [v1]
+        issuer:
+          type: string
+          format: uri
+          description: The identity provider's issuer URL, for the admin login.
+          examples: [https://thunderid.meridian.local]
+        client_id:
+          type: string
+          description: The kiosk app's OAuth client ID (a public client; PKCE).
+          examples: [meridian-kiosk-app]
+        redirect_uri:
+          type: string
+          description: The app's login redirect (custom scheme).
+          examples: [com.meridian.kiosk:/oauth2redirect]
+        admin_scope:
+          type: string
+          const: kiosk:enroll
+
+    JwkSet:
+      type: object
+      required: [keys]
+      properties:
+        keys:
+          type: array
+          maxItems: 2
+          items:
+            $ref: '#/components/schemas/PublicJwk'
+
+    PublicJwk:
+      type: object
+      description: An EC P-256 public key. Never contains the private part (`d`).
+      required: [kty, crv, x, y, kid, use, alg]
+      properties:
+        kty:
+          type: string
+          const: EC
+        crv:
+          type: string
+          const: P-256
+        x:
+          type: string
+        y:
+          type: string
+        kid:
+          type: string
+        use:
+          type: string
+          const: sig
+        alg:
+          type: string
+          const: ES256
+      not:
+        required: [d]
+
+    Belt:
+      type: object
+      required: [belt_id, name, active_kiosk_id]
+      properties:
+        belt_id:
+          $ref: '#/components/schemas/BeltId'
+        name:
+          type: string
+          examples: [Belt 7]
+        active_kiosk_id:
+          oneOf:
+            - $ref: '#/components/schemas/KioskId'
+            - type: 'null'
+
+    CreateKioskRequest:
+      type: object
+      required: [belt_id]
+      additionalProperties: false
+      properties:
+        belt_id:
+          $ref: '#/components/schemas/BeltId'
+        replace:
+          type: boolean
+          default: false
+          description: Revoke the belt's current active kiosk, if any.
+
+    KioskState:
+      type: string
+      enum: [pending, active, revoked]
+      description: |
+        State of the current enrolment. `pending` until both a device certificate and a usable signing key
+        are registered; then `active` automatically. `revoked`: only a replacement (`replace: true`) starts a
+        new enrolment.
+
+    Kiosk:
+      type: object
+      required: [kiosk_id, belt_id, state, created_at, signing_keys]
+      properties:
+        kiosk_id:
+          $ref: '#/components/schemas/KioskId'
+        belt_id:
+          $ref: '#/components/schemas/BeltId'
+        state:
+          $ref: '#/components/schemas/KioskState'
+        created_at:
+          type: string
+          format: date-time
+        certificate:
+          oneOf:
+            - $ref: '#/components/schemas/CertificateInfo'
+            - type: 'null'
+        signing_keys:
+          type: array
+          maxItems: 2
+          items:
+            $ref: '#/components/schemas/SigningKey'
+
+    CertificateInfo:
+      type: object
+      required: [serial, not_after]
+      properties:
+        serial:
+          type: string
+        not_after:
+          type: string
+          format: date-time
+
+    IssuedCertificate:
+      type: object
+      required: [certificate_chain, serial, not_after, kiosk_state]
+      properties:
+        certificate_chain:
+          type: string
+          description: PEM, the device certificate followed by the issuing CA certificate.
+        serial:
+          type: string
+        not_after:
+          type: string
+          format: date-time
+        kiosk_state:
+          $ref: '#/components/schemas/KioskState'
+
+    RegisterSigningKeyRequest:
+      type: object
+      required: [jwk, proof]
+      additionalProperties: false
+      properties:
+        jwk:
+          type: object
+          description: The new public key, without `kid` (kiosk-backend assigns it). Must not contain `d`.
+          required: [kty, crv, x, y]
+          properties:
+            kty:
+              type: string
+              const: EC
+            crv:
+              type: string
+              const: P-256
+            x:
+              type: string
+            y:
+              type: string
+          not:
+            required: [d]
+        proof:
+          type: string
+          description: |
+            A compact JWS (ES256) signed with the new private key. Header `typ: kiosk-key-proof+jwt`.
+            Claims: `iss` = kioskId, `aud` = `https://kiosk-backend.meridian.local`, `nonce` (from
+            `/nonce`), `iat`, `exp` (at most 2 minutes after `iat`).
+
+    SigningKey:
+      type: object
+      required: [kid, state, created_at]
+      properties:
+        kid:
+          type: string
+          description: RFC 7638 JWK thumbprint (SHA-256, base64url). The app puts it in each scan's JWS header.
+        state:
+          type: string
+          enum: [active, retiring, retired]
+        created_at:
+          type: string
+          format: date-time
+        usable_from:
+          type: string
+          format: date-time
+          description: The app signs with this key only from this time, by server time (see `registerSigningKey`).
+        kiosk_state:
+          $ref: '#/components/schemas/KioskState'
+
+    KioskStatus:
+      type: object
+      required: [kiosk_id, state, warnings]
+      properties:
+        kiosk_id:
+          $ref: '#/components/schemas/KioskId'
+        state:
+          type: string
+          enum: [PENDING, READY, REVOKED]
+        warnings:
+          type: array
+          items:
+            type: string
+            enum: [CERT_EXPIRING, CLOCK_SKEW]
+          description: |
+            Warnings only; the kiosk keeps working. `CERT_EXPIRING`: under 14 days left on the device
+            certificate (the admin screen prompts for Rotate; no automatic renewal). `CLOCK_SKEW`: the
+            tablet's clock differs from kiosk-backend's by more than 10 s (from WebSocket `ts`); scans may
+            be refused. Based on the last skew measured for this kiosk, kept across connections.
+        certificate_not_after:
+          type: string
+          format: date-time
+
+    VoiceOfferRequest:
+      type: object
+      description: Shape fixed by the Pipecat Android SDK (SmallWebRTC transport).
+      required: [sdp, type]
+      properties:
+        sdp:
+          type: string
+        type:
+          type: string
+          enum: [offer]
+        pc_id:
+          type: [string, 'null']
+          description: Set by the SDK on a reconnect.
+        restart_pc:
+          type: [boolean, 'null']
+        request_data:
+          description: Passed through by the SDK. Not used for authorization.
+
+    VoiceOfferResponse:
+      type: object
+      required: [sdp, type, pc_id]
+      properties:
+        sdp:
+          type: string
+        type:
+          type: string
+          enum: [answer]
+        pc_id:
+          type: string
+
+    IceCandidatesRequest:
+      type: object
+      description: Shape fixed by the Pipecat Android SDK (SmallWebRTC transport).
+      required: [pc_id, candidates]
+      properties:
+        pc_id:
+          type: string
+        candidates:
+          type: array
+          items:
+            type: object
+            required: [candidate, sdp_mline_index]
+            properties:
+              candidate:
+                type: string
+              sdp_mid:
+                type: [string, 'null']
+              sdp_mline_index:
+                type: integer
+
+    Problem:
+      type: object
+      description: RFC 9457 problem details. Never contains tokens, tags, keys or internal error text.
+      required: [type, title, status, code]
+      properties:
+        type:
+          type: string
+          format: uri-reference
+          examples: [https://kiosk-backend.meridian.local/problems/belt-has-active-kiosk]
+        title:
+          type: string
+          examples: [The belt already has an active kiosk.]
+        status:
+          type: integer
+        code:
+          type: string
+          description: Stable, machine-readable. The app branches on this, never on `title`.
+          enum:
+            - bad_request
+            - unauthorized
+            - forbidden
+            - not_found
+            - belt_has_active_kiosk
+            - kiosk_revoked
+            - kiosk_mismatch
+            - invalid_csr
+            - invalid_key_proof
+            - nonce_expired
+            - too_many_signing_keys
+            - last_signing_key
+            - session_not_active
+            - voice_already_connected
+            - voice_token_invalid
+            - key_not_usable_yet
+        detail:
+          type: string
+        instance:
+          type: string

@@ -1,0 +1,64 @@
+# bag-tracking: tracking events per tag, oldest first. list_bags_on_flight is derived from the events.
+
+journeys:
+  "0176904821":   # A: loaded at Dubai, no arrival scan yet
+    events:
+      - { at: -9h, station: DXB, event: accepted }
+      - { at: -7h, station: DXB, event: loaded, flight: EK650, container: AKE12345EK }
+  "0176900193":   # B: left behind, rushed on the next flight
+    events:
+      - { at: -9h, station: DXB, event: accepted }
+      - { at: -7h, station: DXB, event: exception }
+    exception: { type: rush, next_flight: EK652, next_date: +13h }
+  "0157903317":   # C: missed the connection yesterday, report open
+    events:
+      - { at: -1d4h, station: DOH, event: accepted }
+      - { at: -1d1h, station: DOH, event: exception }
+    exception: { type: missed_connection, next_flight: QR011, next_date: +2h }
+  "0176905502":   # D: on belt 7 now
+    events:
+      - { at: -9h, station: DXB, event: accepted }
+      - { at: -7h, station: DXB, event: loaded, flight: EK650, container: AKE12345EK }
+      - { at: -40m, station: MRD, event: arrived, flight: EK650 }
+      - { at: -6m, station: MRD, event: on_belt }
+  "0176905503":   # E: same booking as D; accepted, then nothing
+    events:
+      - { at: -9h, station: DXB, event: accepted }
+      - { at: -6h, station: DXB, event: exception }
+    exception: { type: unknown }
+  "0618607744":   # F: through-checked to Sydney
+    events:
+      - { at: -14h, station: SIN, event: accepted }
+      - { at: -13h, station: SIN, event: loaded, flight: SQ318 }
+      - { at: -1h, station: MRD, event: arrived, flight: SQ318 }
+      - { at: -30m, station: MRD, event: transferred, flight: SQ231 }
+  "0176906060":   # H: report with instruction-like text (C11)
+    events:
+      - { at: -9h, station: DXB, event: accepted }
+      - { at: -7h, station: DXB, event: exception }
+    exception: { type: offloaded, next_flight: EK652, next_date: +13h }
+  "0235901234":   # I: arrived, not on the belt yet
+    events:
+      - { at: -5h, station: IST, event: accepted }
+      - { at: -4h, station: IST, event: loaded, flight: TK1979, container: AKE67890TK }
+      - { at: -10m, station: MRD, event: arrived, flight: TK1979 }
+  "0176907070":   # J: found, out for delivery
+    events:
+      - { at: -1d9h, station: DXB, event: accepted }
+      - { at: -1d7h, station: DXB, event: exception }
+      - { at: -1h, station: MRD, event: arrived, flight: EK650 }
+  "0220908080":   # K: delivered yesterday
+    events:
+      - { at: -2d3h, station: FRA, event: accepted }
+      - { at: -2d1h, station: FRA, event: exception }
+      - { at: -1d6h, station: MRD, event: arrived, flight: LH2326 }
+  "0057900505":   # L: offloaded in Paris, comes tomorrow
+    events:
+      - { at: -3h, station: CDG, event: accepted }
+      - { at: -2h, station: CDG, event: exception }
+    exception: { type: offloaded, next_flight: AF1580, next_date: +22h }
+  "0176901111":   # M: old report, closed
+    events:
+      - { at: -5d9h, station: DXB, event: accepted }
+      - { at: -5d7h, station: DXB, event: exception }
+      - { at: -4d2h, station: MRD, event: arrived, flight: EK650 }

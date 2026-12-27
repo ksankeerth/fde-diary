@@ -1,0 +1,712 @@
+openapi: 3.1.0
+info:
+  title: Belt agent API
+  version: 0.1.0
+  summary: Internal API between kiosk-backend and one belt agent.
+  description: |
+    Meridian is a fictional airport. This file is the source of truth for the belt agent's HTTP API.
+
+    **One caller.** kiosk-backend is the only client. Each belt has its own agent; kiosk-backend routes a
+    kiosk's sessions to that belt's agent.
+
+    **Shape: POSTs in, one event stream out.**
+    - kiosk-backend opens `GET /v1/sessions/{sessionId}/events` (Server-Sent Events) once per session
+      and keeps it open for the whole session.
+    - Every input (a passenger turn, a scan, a cancel) is a short POST that returns `202 Accepted`.
+    - All output (status, text pieces, cards, scan requests, the final message) arrives on the one
+      stream, tagged with `turn_id`. A scan resumes the waiting turn on the same stream, with the same
+      `turn_id`.
+
+    **The agent only sees text.** Voice is converted in kiosk-backend. `text` is already masked.
+
+    **What never crosses this API:** tokens of any kind, the full bag tag, personal data. The signed scan
+    goes in (in `POST /scans`, untouched); only the tag's last four digits come back.
+
+    **Turn rules**
+    - One turn runs at a time. A new turn cancels the running one (its `message` has `interrupted: true`).
+    - A turn has at most 30 s of agent work. Time waiting for a scan doesn't count; the wait ends with a scan,
+      a `cancelScan` (kiosk-backend owns the 120 s expiry) or a new turn. Backstop: 150 s with none of these →
+      `scan_withdrawn { agent_cancelled }`.
+    - A turn ends with `message` (or `error`), then `turn_done`. Its `card` events come before its `message`.
+    - Starting a turn, or cancelling one, withdraws any open scan request (`scan_withdrawn`).
+
+    **Verified bags.** A session can hold several verified bags, each named by `tag_suffix`. For each, the agent
+    holds three delegated tokens (one per passenger system) in memory only. The full tag is read from those
+    tokens' `tag` claim, injected into tool calls by code, and never given to the LLM.
+    - The LLM picks a bag with `bag`: a verified `tag_suffix`, or `new`. `new` or an unverified suffix →
+      `scan_required { another_bag }`; after the scan the pending call runs with the newly verified bag, and the
+      answer names its suffix.
+    - `bag` left out: the only verified bag; none → `scan_required { bag_lookup }`; 2+ → tool error, the LLM
+      asks which (`clarify`).
+    - A `token_expired` re-scan must carry the same tag, else `scan_failed { invalid }`: the new tokens are
+      dropped and no bag is added.
+    - A different tag with the same `tag_suffix` as a verified bag is refused: `scan_failed { invalid }`, the new
+      tokens are dropped.
+    - After a scan is cancelled, failed, withdrawn or `limit_reached` in a turn, later passenger tool calls in
+      that turn get the "no scan" result without a new `scan_required`.
+
+    **Rules for changing this file**
+    - Add fields and events; never rename or remove them within `v1`.
+    - Readers ignore unknown fields and unknown event types.
+    - New card kinds, reply kinds or event types need architect review.
+  license:
+    name: Apache-2.0
+    identifier: Apache-2.0
+
+# Default for every operation: kiosk-backend's token required. Only /healthz opts out.
+security:
+  - kioskBackendBearer: ['agent:converse']
+
+servers:
+  - url: https://belt-agent-{belt}.meridian.local:8443
+    description: One agent per belt, on the internal network.
+    variables:
+      belt:
+        default: '07'
+        description: Two digits, the same `NN` as the kiosk `kiosk-belt-NN`.
+
+tags:
+  - name: sessions
+    description: Create and end a passenger session.
+  - name: input
+    description: Passenger turns, scans and cancels. Each returns 202; results arrive on the stream.
+  - name: stream
+    description: The session's single event stream (Server-Sent Events).
+  - name: health
+    description: Liveness.
+
+paths:
+
+  /healthz:
+    get:
+      tags: [health]
+      operationId: getHealth
+      summary: Liveness.
+      security: []
+      responses:
+        '200':
+          description: The agent is running.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status]
+                properties:
+                  status:
+                    type: string
+                    const: ok
+
+  /v1/sessions:
+    post:
+      tags: [sessions]
+      operationId: createSession
+      summary: Create a session for a passenger conversation at this agent's belt.
+      description: |
+        The agent refuses a `kiosk_id` that isn't its own belt's kiosk (`403`).
+
+        After an agent restart, kiosk-backend calls this again with the same `session_id`; the session
+        starts over as anonymous (no history, no verified tags, no tokens).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateSessionRequest'
+      responses:
+        '201':
+          description: Session created.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Session'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '409':
+          $ref: '#/components/responses/Conflict'
+
+  /v1/sessions/{sessionId}:
+    delete:
+      tags: [sessions]
+      operationId: deleteSession
+      summary: End the session and wipe it.
+      description: |
+        Closes the event stream and wipes the history, verified tags, delegated tokens and any pending
+        tool call. Idempotent: deleting a session that doesn't exist also returns `204`.
+      parameters:
+        - $ref: '#/components/parameters/SessionId'
+      responses:
+        '204':
+          description: Session ended and wiped.
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+
+  /v1/sessions/{sessionId}/events:
+    get:
+      tags: [stream]
+      operationId: streamSessionEvents
+      summary: The session's event stream (Server-Sent Events), open for the whole session.
+      description: |
+        **Format.** Each event is:
+
+        ```
+        id: 58
+        event: delta
+        data: {"turn_id":"t-7","text":"Your bag "}
+
+        ```
+
+        - `id` increases by one per event within the session.
+        - `event` and `data` follow the `SessionEvent` schema: `data` is one JSON object matching the
+          schema for that `event` name.
+        - A keep-alive comment (`: ping`) is sent every 15 s.
+
+        **Opening.** kiosk-backend opens the stream right after `POST /v1/sessions`, before the first turn,
+        without `Last-Event-ID`: the agent then sends every event of the session it still holds.
+
+        **Reconnecting.** Send `Last-Event-ID` with the last `id` received; the agent replays every later
+        event it still holds (about the last 2 minutes). After a drop the agent keeps the session for a
+        30 s grace period. `id`s restart at 1 for a re-created session, so kiosk-backend never sends a
+        `Last-Event-ID` from before the re-creation.
+
+        **One stream per session.** A new connection replaces an existing one, which the agent closes.
+        This clears half-dead connections.
+
+        **`404 session_not_found`** means the agent no longer has the session (for example, it
+        restarted). kiosk-backend then creates it again (`POST /v1/sessions`) and resends the unanswered
+        question.
+      parameters:
+        - $ref: '#/components/parameters/SessionId'
+        - name: Last-Event-ID
+          in: header
+          required: false
+          schema:
+            type: string
+            pattern: '^[0-9]+$'
+      responses:
+        '200':
+          description: The event stream.
+          content:
+            text/event-stream:
+              schema:
+                $ref: '#/components/schemas/SessionEvent'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /v1/sessions/{sessionId}/turns:
+    post:
+      tags: [input]
+      operationId: postTurn
+      summary: A passenger turn (typed, or spoken and transcribed).
+      description: |
+        Cancels any turn still running in this session first (see "Turn rules"). The answer arrives on the
+        event stream.
+      parameters:
+        - $ref: '#/components/parameters/SessionId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TurnRequest'
+      responses:
+        '202':
+          $ref: '#/components/responses/Accepted'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /v1/sessions/{sessionId}/turns/{turnId}/cancel:
+    post:
+      tags: [input]
+      operationId: cancelTurn
+      summary: Stop a running turn (the passenger interrupted).
+      description: |
+        Called by kiosk-backend on barge-in (2+ spoken words during an answer) or the kiosk's Stop button. Stops the LLM call; a tool call
+        already sent may still complete, its result discarded. Then emits `scan_withdrawn` (if a scan was open),
+        `message { interrupted: true }` with the text produced so far, and `turn_done`.
+        Idempotent; cancelling a finished turn is accepted and emits nothing (kiosk-backend stops any speech itself).
+      parameters:
+        - $ref: '#/components/parameters/SessionId'
+        - $ref: '#/components/parameters/TurnId'
+      responses:
+        '202':
+          $ref: '#/components/responses/Accepted'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+  /v1/sessions/{sessionId}/scans:
+    post:
+      tags: [input]
+      operationId: postScan
+      summary: A signed bag tag scan, answering a `scan_required` event.
+      description: |
+        kiosk-backend has already checked the scan and forwards the assertion **unchanged**. The identity
+        provider doesn't check `typ`, the claim set or the lifetime (tested 2026-12-26), so the agent checks again.
+
+        The agent:
+        1. `request_id` = the open request it emitted in `scan_required`; else `409 no_pending_scan`;
+        2. checks the scan (`checks.belt-agent` in `scan-assertion.schema.json`): first reads the unverified
+           `iss`, only to choose the error (not its own belt's kiosk → `scan_failed { wrong_kiosk }`);
+           then signature against the kiosk's JWKS, header, `iss` and `kiosk` = its own belt's kiosk (else
+           `scan_failed { wrong_kiosk }`), `sub` = this session, time window, `jti` not seen by this agent,
+           `iat` ≥ agent process start + 30 s (a scan refused only by this rule is `exchange_failed`, not counted: an honest scan just after a restart), `method` = `scan` unless the agent's config has
+           `allow_manual: true` (default false; demo build true);
+        3. exchanges it for three delegated tokens, one per passenger system, in parallel;
+        4. **all three** succeed, carry the expected scope, and carry the same `tag` → `scan_verified`.
+           Otherwise `scan_failed` and no token is kept: `invalid` only if step 2 failed (the agent's own check),
+           or a `token_expired` re-scan's `tag` is not the requested bag's (no new bag), or a different tag has the
+           same `tag_suffix` as a verified bag.
+           The agent has already verified the scan, so any identity provider failure, including a rejected subject
+           token (`400 invalid_grant` / `invalid_request`, e.g. the IdP can't fetch the kiosk JWKS), agent client
+           rejected, 5xx, 429, timeout or scope missing → `exchange_failed` (not counted; the agent alerts);
+        5. resumes the waiting turn. After `scan_failed` the turn ends with a `message` (e.g. "That didn't work,
+           please try again or ask at the baggage services desk").
+
+        If the request is withdrawn (new turn, cancel, `cancelScan`, backstop) while exchanges run, the tokens are
+        discarded, no bag is stored, and no `scan_verified` or `scan_failed` is emitted.
+
+        The assertion and the tokens are never logged or returned.
+      parameters:
+        - $ref: '#/components/parameters/SessionId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ScanRequest'
+      responses:
+        '202':
+          $ref: '#/components/responses/Accepted'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+
+  /v1/sessions/{sessionId}/scans/{requestId}/cancel:
+    post:
+      tags: [input]
+      operationId: cancelScan
+      summary: The waiting scan won't come.
+      description: |
+        The passenger cancelled, the scan request expired, or the tag limit is reached (kiosk-backend
+        decides; the agent never sees the count). The agent answers on the stream, e.g. pointing the
+        passenger to the baggage services desk for `limit_reached`. `requestId` must be the open request
+        from `scan_required`; else `409 scan_request_mismatch`.
+      parameters:
+        - $ref: '#/components/parameters/SessionId'
+        - $ref: '#/components/parameters/RequestId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CancelScanRequest'
+      responses:
+        '202':
+          $ref: '#/components/responses/Accepted'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+
+components:
+
+  securitySchemes:
+    kioskBackendBearer:
+      type: oauth2
+      description: |
+        kiosk-backend's own access token from the identity provider (`client_credentials` with
+        `private_key_jwt`). The agent validates signature, `iss`, `aud` (its own belt, `https://belt-agent-NN.meridian.local`),
+        expiry, scope `agent:converse`, and that `client_id` is `kiosk-backend`. Any other client is
+        refused, even with the right scope.
+      flows:
+        clientCredentials:
+          tokenUrl: https://thunderid.meridian.local/oauth2/token
+          scopes:
+            agent:converse: Send passenger turns and scans to a belt agent, and read its event stream.
+
+  parameters:
+    SessionId:
+      name: sessionId
+      in: path
+      required: true
+      schema:
+        $ref: '#/components/schemas/SessionId'
+    TurnId:
+      name: turnId
+      in: path
+      required: true
+      schema:
+        $ref: '#/components/schemas/TurnId'
+    RequestId:
+      name: requestId
+      in: path
+      required: true
+      schema:
+        $ref: '#/components/schemas/RequestId'
+
+  responses:
+    Accepted:
+      description: Accepted. The result arrives on the session's event stream.
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [accepted]
+            properties:
+              accepted:
+                type: boolean
+                const: true
+    BadRequest:
+      description: The request is malformed or fails validation.
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    Unauthorized:
+      description: Missing or invalid token. The body never says which check failed.
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    Forbidden:
+      description: Valid token, but not allowed (wrong client, missing scope, or a kiosk that isn't this belt's).
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    NotFound:
+      description: No such session (or turn, or scan request).
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+    Conflict:
+      description: The request conflicts with the session's state.
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+
+  schemas:
+
+    # ---------- identifiers (shared with the kiosk WebSocket) ----------
+    KioskId:
+      $ref: '../shared/conversation.schema.yaml#/$defs/KioskId'
+    SessionId:
+      $ref: '../shared/conversation.schema.yaml#/$defs/SessionId'
+    TurnId:
+      $ref: '../shared/conversation.schema.yaml#/$defs/TurnId'
+    RequestId:
+      $ref: '../shared/conversation.schema.yaml#/$defs/RequestId'
+      description: Set by the belt agent in `scan_required`; kiosk-backend uses it in `scan.request` and `POST /scans`.
+    TagSuffix:
+      $ref: '../shared/conversation.schema.yaml#/$defs/TagSuffix'
+
+    # ---------- requests ----------
+    CreateSessionRequest:
+      type: object
+      required: [session_id, kiosk_id]
+      additionalProperties: false
+      properties:
+        session_id:
+          $ref: '#/components/schemas/SessionId'
+        kiosk_id:
+          $ref: '#/components/schemas/KioskId'
+        language:
+          type: string
+          enum: [en]
+          default: en
+          description: BCP 47 language tag for the agent's answers.
+          examples: [en]
+
+    Session:
+      type: object
+      required: [session_id, auth_level]
+      properties:
+        session_id:
+          $ref: '#/components/schemas/SessionId'
+        auth_level:
+          $ref: '#/components/schemas/AuthLevel'
+
+    AuthLevel:
+      $ref: '../shared/conversation.schema.yaml#/$defs/AuthLevel'
+
+    TurnRequest:
+      type: object
+      required: [turn_id, text, input]
+      additionalProperties: false
+      properties:
+        turn_id:
+          $ref: '#/components/schemas/TurnId'
+        text:
+          type: string
+          minLength: 1
+          maxLength: 2000
+          description: The passenger's words, already masked by kiosk-backend (e.g. a typed tag becomes `[TAG]`).
+        input:
+          type: string
+          enum: [text, voice]
+          description: How the passenger asked. Doesn't change what the agent may do; only how it phrases answers.
+
+    ScanRequest:
+      type: object
+      required: [request_id, assertion]
+      additionalProperties: false
+      properties:
+        request_id:
+          $ref: '#/components/schemas/RequestId'
+        assertion:
+          type: string
+          description: |
+            The kiosk's signed scan (compact JWS, `typ: kiosk-scan+jwt`), exactly as the kiosk produced it.
+            Its claims are specified in `contracts/tokens/scan-assertion.schema.json`. Never logged.
+
+    CancelScanRequest:
+      type: object
+      required: [reason]
+      additionalProperties: false
+      properties:
+        reason:
+          type: string
+          enum: [user, expired, limit_reached]
+
+    # ---------- stream events ----------
+    SessionEvent:
+      description: |
+        One Server-Sent Event, as the fields of the SSE message: `id` → SSE `id:`, `event` → SSE `event:`,
+        `data` → SSE `data:` (one line of JSON). The `data` schema depends on `event`.
+      type: object
+      required: [id, event, data]
+      properties:
+        id:
+          type: string
+          pattern: '^[0-9]+$'
+        event:
+          type: string
+          enum: [status, delta, card, scan_required, scan_verified, scan_failed, scan_withdrawn, message, error, turn_done]
+        data:
+          type: object
+      allOf:
+        - if: { properties: { event: { const: status } } }
+          then: { properties: { data: { $ref: '#/components/schemas/StatusEvent' } } }
+        - if: { properties: { event: { const: delta } } }
+          then: { properties: { data: { $ref: '#/components/schemas/DeltaEvent' } } }
+        - if: { properties: { event: { const: card } } }
+          then: { properties: { data: { $ref: '#/components/schemas/CardEvent' } } }
+        - if: { properties: { event: { const: scan_required } } }
+          then: { properties: { data: { $ref: '#/components/schemas/ScanRequiredEvent' } } }
+        - if: { properties: { event: { const: scan_verified } } }
+          then: { properties: { data: { $ref: '#/components/schemas/ScanVerifiedEvent' } } }
+        - if: { properties: { event: { const: scan_failed } } }
+          then: { properties: { data: { $ref: '#/components/schemas/ScanFailedEvent' } } }
+        - if: { properties: { event: { const: scan_withdrawn } } }
+          then: { properties: { data: { $ref: '#/components/schemas/ScanWithdrawnEvent' } } }
+        - if: { properties: { event: { const: message } } }
+          then: { properties: { data: { $ref: '#/components/schemas/MessageEvent' } } }
+        - if: { properties: { event: { const: error } } }
+          then: { properties: { data: { $ref: '#/components/schemas/ErrorEvent' } } }
+        - if: { properties: { event: { const: turn_done } } }
+          then: { properties: { data: { $ref: '#/components/schemas/TurnDoneEvent' } } }
+
+    StatusEvent:
+      type: object
+      required: [turn_id, state]
+      properties:
+        turn_id:
+          $ref: '#/components/schemas/TurnId'
+        state:
+          type: string
+          enum: [working, idle]
+        label:
+          type: string
+          maxLength: 80
+          description: Short, passenger-friendly, e.g. "Checking bag tracking…". No data values.
+
+    DeltaEvent:
+      type: object
+      required: [turn_id, text]
+      properties:
+        turn_id:
+          $ref: '#/components/schemas/TurnId'
+        text:
+          type: string
+          maxLength: 500
+          description: The next piece of the answer. kiosk-backend masks it before the screen or speech.
+
+    CardEvent:
+      type: object
+      required: [turn_id, card]
+      additionalProperties: false
+      properties:
+        turn_id:
+          $ref: '#/components/schemas/TurnId'
+        card:
+          $ref: '../shared/conversation.schema.yaml#/$defs/Card'
+
+    ScanRequiredEvent:
+      type: object
+      description: |
+        A tool the agent chose needs a scan: no verified bag yet (`bag_lookup`, …), a further bag
+        (`another_bag`), or a verified bag's tokens expired (`token_expired`, with `tag_suffix`). The turn pauses;
+        the pending tool call is kept. One open request per session. kiosk-backend checks the tag limit and asks
+        the kiosk for a scan. Whether a tool needs a scan is set in the agent's code (the tool registry), never
+        by the LLM.
+      required: [turn_id, request_id, reason]
+      properties:
+        turn_id:
+          $ref: '#/components/schemas/TurnId'
+        request_id:
+          $ref: '#/components/schemas/RequestId'
+        reason:
+          $ref: '../shared/conversation.schema.yaml#/$defs/ScanReason'
+        tag_suffix:
+          $ref: '#/components/schemas/TagSuffix'
+          description: Only for `token_expired`.
+
+    ScanWithdrawnEvent:
+      type: object
+      description: The open scan request is closed without a scan (new turn, cancel, or session ending).
+      required: [turn_id, request_id, reason]
+      properties:
+        turn_id:
+          $ref: '#/components/schemas/TurnId'
+        request_id:
+          $ref: '#/components/schemas/RequestId'
+        reason:
+          type: string
+          enum: [superseded, interrupted, agent_cancelled]
+
+    ScanVerifiedEvent:
+      type: object
+      required: [turn_id, request_id, tag_suffix]
+      properties:
+        turn_id:
+          $ref: '#/components/schemas/TurnId'
+        request_id:
+          $ref: '#/components/schemas/RequestId'
+        tag_suffix:
+          $ref: '#/components/schemas/TagSuffix'
+
+    ScanFailedEvent:
+      type: object
+      required: [turn_id, request_id, reason]
+      properties:
+        turn_id:
+          $ref: '#/components/schemas/TurnId'
+        request_id:
+          $ref: '#/components/schemas/RequestId'
+        reason:
+          type: string
+          enum: [invalid, wrong_kiosk, exchange_failed]
+          description: |
+            `invalid`: the agent's check failed, or the tag was refused after exchange; an identity
+            provider rejection is `exchange_failed`.
+            `wrong_kiosk`: the scan's issuer isn't this belt's kiosk. `exchange_failed`: any other failure
+            (identity provider unreachable or erroring, agent client rejected, scope missing); not the passenger's.
+
+    MessageEvent:
+      type: object
+      required: [turn_id, text, kind]
+      properties:
+        turn_id:
+          $ref: '#/components/schemas/TurnId'
+        text:
+          type: string
+          maxLength: 2000
+          description: "The final text of the turn: all text streamed (`delta`) in it, across LLM steps; streaming stops at 2000 characters. kiosk-backend masks it before the screen or speech."
+        kind:
+          $ref: '#/components/schemas/ReplyKind'
+        suggestions:
+          $ref: '../shared/conversation.schema.yaml#/$defs/Suggestions'
+        interrupted:
+          type: boolean
+          default: false
+          description: Cancelled by a new turn or barge-in; `text` is what was produced so far.
+
+    ReplyKind:
+      $ref: '../shared/conversation.schema.yaml#/$defs/ReplyKind'
+
+    ErrorEvent:
+      type: object
+      required: [code, retryable]
+      properties:
+        turn_id:
+          $ref: '#/components/schemas/TurnId'
+        code:
+          type: string
+          enum: [system_unavailable, tool_denied, llm_unavailable, turn_timeout, internal]
+          description: |
+            `tool_denied`: the gateway refused a tool call (logged by the gateway). Never includes the
+            gateway's or a system's error text.
+        retryable:
+          type: boolean
+
+    TurnDoneEvent:
+      type: object
+      required: [turn_id]
+      properties:
+        turn_id:
+          $ref: '#/components/schemas/TurnId'
+
+    # ---------- errors ----------
+    Problem:
+      type: object
+      description: RFC 9457 problem details. Never contains tokens, tags, assertions or internal error text.
+      required: [type, title, status, code]
+      properties:
+        type:
+          type: string
+          format: uri-reference
+        title:
+          type: string
+        status:
+          type: integer
+        code:
+          type: string
+          description: Stable, machine-readable. kiosk-backend branches on this, never on `title`.
+          enum:
+            - bad_request
+            - unauthorized
+            - forbidden
+            - kiosk_not_this_belt
+            - session_exists
+            - session_not_found
+            - turn_not_found
+            - no_pending_scan
+            - scan_request_mismatch
+        detail:
+          type: string
+        instance:
+          type: string
